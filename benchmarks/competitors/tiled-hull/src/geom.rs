@@ -39,6 +39,32 @@ pub fn side(a: D3, b: D3, c: D3, q: D3) -> f64 {
     -orient3d(k(a), k(b), k(c), k(q))
 }
 
+/// Offset between two sites, and its largest component.
+#[derive(Clone, Copy)]
+pub struct Spoke {
+    d: D3,
+    m: f64,
+}
+
+impl Spoke {
+    #[inline]
+    pub fn new(from: D3, to: D3) -> Self {
+        let d = sub(to, from);
+        let m = d[0].abs().max(d[1].abs()).max(d[2].abs());
+        Spoke { d, m }
+    }
+}
+
+/// Unchecked access for indices that a `Hull` made itself.
+///
+/// # Safety
+/// `i` must be in bounds.
+#[inline(always)]
+pub unsafe fn at<T>(s: &[T], i: u32) -> &T {
+    debug_assert!((i as usize) < s.len());
+    s.get_unchecked(i as usize)
+}
+
 /// Hull facet. `n` is its outward normal, so `n / |n|` is the Voronoi vertex.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
@@ -53,36 +79,44 @@ pub struct Tri {
 }
 
 impl Tri {
+    /// Placeholder to be overwritten by `set`.
+    pub const EMPTY: Self = Tri {
+        n: [0.0; 3],
+        d: 0.0,
+        err: 0.0,
+        v: [0; 3],
+        a: [0; 3],
+    };
+
+    /// Make this the facet `v` with links `a`, where `v[0]` is at `x` and `e`
+    /// and `f` lead from there to the other two corners.
+    ///
+    /// Fields are stored one by one, in place. Returning a `Tri` by value may
+    /// have it assembled on the stack and copied by wide loads that stall on
+    /// the narrow stores; see `benchmarks/planar`.
     #[inline]
-    pub fn new(p: &[D3], v: [u32; 3], a: [u32; 3]) -> Self {
-        let x = p[v[0] as usize];
-        let e = sub(p[v[1] as usize], x);
-        let f = sub(p[v[2] as usize], x);
-        let n = cross(e, f);
-        let m = |w: D3| w[0].abs().max(w[1].abs()).max(w[2].abs());
+    pub fn set(&mut self, v: [u32; 3], a: [u32; 3], x: D3, e: &Spoke, f: &Spoke) {
+        let n = cross(e.d, f.d);
+        [self.v[0], self.v[1], self.v[2]] = v;
+        [self.a[0], self.a[1], self.a[2]] = a;
+        [self.n[0], self.n[1], self.n[2]] = n;
+        self.d = dot(n, x);
         // u = 2^-53. |dn|_1 <= 24u|e||f| and |q - x|_inf <= 2; the two dots
         // and the subtraction add <= 7u|n|_1. Constants are rounded up.
-        let err = 7.2e-15 * m(e) * m(f) + 1.2e-15 * (n[0].abs() + n[1].abs() + n[2].abs());
-        Tri {
-            n,
-            d: dot(n, x),
-            err,
-            v,
-            a,
-        }
+        self.err = 7.2e-15 * e.m * f.m + 1.2e-15 * (n[0].abs() + n[1].abs() + n[2].abs());
     }
 
     /// Whether point `q` (global id `g`) lies strictly outside this facet.
     #[inline]
-    pub fn sees(&self, p: &[D3], gid: &[u32], q: D3, g: u32) -> bool {
-        let s = dot(self.n, q) - self.d;
+    pub fn sees(&self, p: &[D3], gid: &[u32], q: &D3, g: u32) -> bool {
+        let s = self.n[0] * q[0] + self.n[1] * q[1] + self.n[2] * q[2] - self.d;
         if s > self.err {
             return true;
         }
         if s < -self.err {
             return false;
         }
-        self.sees_exact(p, gid, q, g)
+        self.sees_exact(p, gid, *q, g)
     }
 
     /// Value usable for ranking violators, `None` if certainly not visible.
@@ -120,6 +154,42 @@ impl Tri {
     }
 }
 
+/// One Hilbert step over 4 bits of each coordinate: by orientation, then
+/// `x << 4 | y`, giving `next orientation << 8 | 8 key bits`.
+const STEP: [[u16; 256]; 4] = {
+    let mut table = [[0; 256]; 4];
+    let mut i = 0;
+    while i < 1024 {
+        let (mut key, mut swap, mut flip) = (0, (i >> 8) & 1, i >> 9);
+        let mut bit = 4;
+        while bit > 0 {
+            bit -= 1;
+            let (bx, by) = ((i >> (4 + bit)) & 1, (i >> bit) & 1);
+            let t = (bx ^ by) & swap;
+            let (bx, by) = (bx ^ t ^ flip, by ^ t ^ flip);
+            key = (key << 2) | ((3 * bx) ^ by);
+            flip ^= bx & (by ^ 1);
+            swap ^= by ^ 1;
+        }
+        table[i >> 8][i & 255] = ((flip << 1 | swap) << 8 | key) as u16;
+        i += 1;
+    }
+    table
+};
+
+/// 32-bit Hilbert index of 16-bit grid coordinates.
+#[inline]
+fn hilbert(x: u32, y: u32) -> u32 {
+    let (mut key, mut state) = (0, 0);
+    for shift in [12, 8, 4, 0] {
+        let cell = ((x >> shift) & 15) << 4 | ((y >> shift) & 15);
+        let step = STEP[state & 3][cell as usize] as u32;
+        key = key << 8 | (step & 255);
+        state = (step >> 8) as usize;
+    }
+    key
+}
+
 /// 31-bit cube-face Hilbert key.
 #[inline]
 pub fn hilbert_key(p: [f32; 3]) -> u32 {
@@ -140,14 +210,6 @@ pub fn hilbert_key(p: [f32; 3]) -> u32 {
     };
     let q = |t: f32| (((t + 1.0) * 8192.0) as u32).min(16383);
     let (x, y) = (q(u), q(v));
-    let (mut key, mut swap, mut flip) = (2 * axis + f as u32, 0u32, 0u32);
-    for bit in (0..14).rev() {
-        let (bx, by) = ((x >> bit) & 1, (y >> bit) & 1);
-        let t = (bx ^ by) & swap;
-        let (bx, by) = (bx ^ t ^ flip, by ^ t ^ flip);
-        key = (key << 2) | ((3 * bx) ^ by);
-        flip ^= bx & (by ^ 1);
-        swap ^= by ^ 1;
-    }
-    key
+    // Two leading zero bits leave the curve's orientation unchanged.
+    (2 * axis + f as u32) << 28 | hilbert(x, y)
 }

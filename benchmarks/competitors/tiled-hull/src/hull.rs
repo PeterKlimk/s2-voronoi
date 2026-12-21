@@ -9,7 +9,6 @@ pub struct Hull {
     /// Triangles created by the most recent insertion.
     pub fresh: Vec<u32>,
     last: u32,
-    dead: Vec<u32>,
     stack: Vec<u32>,
     horizon: Vec<(u32, u32, u32)>,
 }
@@ -33,8 +32,11 @@ impl Hull {
         }
         let (b, c) = if turn > 0.0 { (2, 1) } else { (1, 2) };
         for v in [[0, b, c], [0, c, 3], [c, b, 3], [b, 0, 3]] {
-            self.tri
-                .push(Tri::new(p, v.map(|k: usize| s[k] as u32), [0; 3]));
+            let v = v.map(|k: usize| s[k] as u32);
+            let [x, y, z] = v.map(|i| p[i as usize]);
+            let mut t = Tri::EMPTY;
+            t.set(v, [0; 3], x, &Spoke::new(x, y), &Spoke::new(x, z));
+            self.tri.push(t);
         }
         for i in 0..12 {
             for j in 0..12 {
@@ -52,25 +54,26 @@ impl Hull {
 
     #[inline]
     fn visible(&self, t: u32, i: usize) -> bool {
-        self.tri[t as usize].sees(&self.p, &self.gid, self.p[i], self.gid[i])
+        self.tri[t as usize].sees(&self.p, &self.gid, &self.p[i], self.gid[i])
     }
 
     /// Walk toward the facet pierced by the ray through point `i`. Inexact
     /// steering is harmless: visibility is exact and a scan backs it up.
     #[inline]
     fn locate(&self, i: usize) -> Option<u32> {
-        let q = self.p[i];
+        let (q, g) = (self.p[i], self.gid[i]);
         let (mut t, mut from) = (self.last, 3u32);
         for _ in 0..4096 {
-            if self.visible(t, i) {
+            // SAFETY: links and vertices always refer to existing entries.
+            let tri = unsafe { at(&self.tri, t) };
+            if tri.sees(&self.p, &self.gid, &q, g) {
                 return Some(t);
             }
-            let tri = &self.tri[t as usize];
             let (mut best, mut next) = (0.0, 3);
             for e in 0..3u32 {
                 if e != from {
-                    let x = self.p[tri.v[e as usize] as usize];
-                    let y = self.p[tri.v[(e as usize + 1) % 3] as usize];
+                    let x = unsafe { *at(&self.p, tri.v[e as usize]) };
+                    let y = unsafe { *at(&self.p, tri.v[(e as usize + 1) % 3]) };
                     let s = dot(cross(sub(y, x), sub(q, x)), x);
                     if s < best {
                         (best, next) = (s, e);
@@ -98,44 +101,54 @@ impl Hull {
             return false;
         };
         let (q, g) = (self.p[i], self.gid[i]);
-        self.dead.clear();
+        self.fresh.clear();
         self.horizon.clear();
         let first = &mut self.tri[t as usize];
         self.stack.extend([first.a[2], first.a[1], first.a[0]]);
         first.v[0] |= DEAD;
-        self.dead.push(t);
+        self.fresh.push(t);
         // Depth-first in edge order, so the horizon comes out as a CCW loop.
-        while let Some(h) = self.stack.pop() {
-            let (t, e) = ((h >> 2) as usize, (h & 3) as usize);
-            let tri = &self.tri[t];
-            if tri.v[0] & DEAD != 0 {
-                continue;
-            }
-            if tri.sees(&self.p, &self.gid, q, g) {
-                self.stack.extend([tri.a[(e + 2) % 3], tri.a[(e + 1) % 3]]);
-                self.tri[t].v[0] |= DEAD;
-                self.dead.push(t as u32);
-            } else {
-                self.horizon.push((h, tri.v[(e + 1) % 3], tri.v[e]));
+        while let Some(mut h) = self.stack.pop() {
+            loop {
+                let e = (h & 3) as usize;
+                // SAFETY: links always refer to existing facets.
+                let tri = unsafe { self.tri.get_unchecked_mut((h >> 2) as usize) };
+                if tri.v[0] & DEAD != 0 {
+                    break;
+                }
+                if !tri.sees(&self.p, &self.gid, &q, g) {
+                    self.horizon.push((h, tri.v[(e + 1) % 3], tri.v[e]));
+                    break;
+                }
+                tri.v[0] |= DEAD;
+                self.fresh.push(h >> 2);
+                self.stack.push(tri.a[(e + 2) % 3]);
+                h = tri.a[(e + 1) % 3];
             }
         }
+        // A cavity of k facets has k + 2 sides, so its storage is all reused.
         let m = self.horizon.len();
-        self.fresh.clear();
-        self.fresh
-            .extend_from_slice(&self.dead[..self.dead.len().min(m)]);
+        if m < 3 || self.fresh.len() > m {
+            return false;
+        }
         while self.fresh.len() < m {
             self.fresh.push(self.tri.len() as u32);
-            self.tri.push(self.tri[0]);
+            self.tri.push(Tri::EMPTY);
         }
+        // Consecutive facets share a spoke, so each is computed once.
+        // SAFETY: horizon vertices belong to existing facets.
+        let spoke = |v: u32| Spoke::new(q, unsafe { *at(&self.p, v) });
         let mut prev = self.fresh[m - 1];
-        for j in 0..m {
-            let (h, a, b) = self.horizon[j];
+        let mut from = spoke(self.horizon[0].1);
+        for (j, &(h, a, b)) in self.horizon.iter().enumerate() {
             let me = self.fresh[j];
             let next = self.fresh[if j + 1 == m { 0 } else { j + 1 }];
-            self.tri[me as usize] =
-                Tri::new(&self.p, [i as u32, a, b], [4 * prev + 2, h, 4 * next]);
+            let to = spoke(b);
+            let adj = [4 * prev + 2, h, 4 * next];
+            self.tri[me as usize].set([i as u32, a, b], adj, q, &from, &to);
             self.tri[(h >> 2) as usize].a[(h & 3) as usize] = 4 * me + 1;
             prev = me;
+            from = to;
         }
         self.last = self.fresh[0];
         true

@@ -295,23 +295,31 @@ by each adapter's serial traversal and is not compared.
 
 ### Follow-up tuning
 
-The tables above predate two changes first found on the planar port
-(`../planar`): each tile loads only the foreign sites inside its margins rather
-than whole 16-site leaves, and inserts its own sites coarse to fine. Tiles grew
-from 10,000 to 15,000 sites. Before and after, alternating fresh processes,
-median `construct_ms` over 3 (one thread) or 11 (16 threads) rounds:
+The tables above predate two rounds of tuning first worked out on the planar
+port, whose README (`../planar`) explains them. Round one loads exact halos,
+inserts coarse to fine and uses 15,000-site tiles. Round two builds facets in
+place, streams tile output to its final position, groups halo queries, and
+speeds up the sort. Median `construct_ms` of fresh, alternating processes, 3
+rounds on one thread and 11 on 16; round one was compared in an earlier session.
 
-| Input | 1 thread | 16 threads |
-|---|---:|---:|
-| fib 1M | 418 → 359 | 55 → 50 |
-| uniform 1M | 456 → 393 | 59 → 55 |
-| clustered 1M | 518 → 454 | 65 → 59 |
-| mega 1M | 494 → 435 | 63 → 58 |
-| fib 4M | - | 183 → 169 |
-| uniform 4M | 1,980 → 1,673 | 200 → 183 |
+| Input | Threads | Original | Round one | Round two |
+|---|---:|---:|---:|---:|
+| fib 1M | 1 | 418 | 354 | **245** |
+| uniform 1M | 1 | 456 | 394 | **282** |
+| clustered 1M | 1 | 518 | 456 | **339** |
+| mega 1M | 1 | 494 | 435 | **305** |
+| uniform 4M | 1 | 1,980 | 1,657 | **1,174** |
+| fib 1M | 16 | 55 | 49 | **43** |
+| uniform 1M | 16 | 59 | 53 | **40** |
+| clustered 1M | 16 | 65 | 57 | **49** |
+| mega 1M | 16 | 63 | 56 | **51** |
+| fib 4M | 16 | 183 | 170 | **130** |
+| uniform 4M | 16 | 200 | 184 | **139** |
 
-The topology is unchanged on all 19 inputs compared, and the exact audit is
-clean on those and on uniform 10M. The other backends were not rerun.
+Round two also cuts user cycles by 20-27% on the 1M inputs at both thread
+counts. Topology is unchanged by either round on all 19 inputs compared, and the
+exact audit is clean on those and on uniform 10M. Other programs were running
+during round two, and the other backends were not rerun.
 
 ## August 2026 native Linux result
 
