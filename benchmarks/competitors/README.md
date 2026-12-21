@@ -17,6 +17,8 @@ The backends deliberately span different algorithm families:
 - `tiled-hull`: tiled parallel spherical Delaunay (3D convex hull) with exact
   predicates, written for this harness; see the December 2026 result.
 - `bench_cgal_sphere`: CGAL incremental Delaunay triangulation on the sphere.
+- `bench_geogram_sphere`: Geogram, by 3D Delaunay with the sphere centre added
+  (`geogram-3d`, parallel) or stereographic 2D Delaunay (`geogram-2d`, serial).
 - `bench_qhull_sphere`: Qhull 3D convex hull, dual to spherical Delaunay.
 - `bench-stripack-sphere`: classical incremental spherical Delaunay via STRIPACK.
 - `bench_vortex_sphere`: Vortex's kNN-driven spherical clipping, the closest
@@ -57,6 +59,18 @@ cmake -S benchmarks/competitors -B target/competitors/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DFADE2D_ROOT="$PWD/target/competitors/fade/fadeRelease_v2.17.3"
 cmake --build target/competitors/build --target bench_fade2d_sphere
+
+# Optional Geogram adapter, against a checkout of BrunoLevy/geogram:
+G=target/competitors/geogram-src
+cmake -S $G -B target/competitors/geogram -DCMAKE_BUILD_TYPE=Release \
+  -DVORPALINE_PLATFORM=Linux64-gcc-dynamic -DGEOGRAM_LIB_ONLY=ON \
+  -DGEOGRAM_WITH_GRAPHICS=OFF -DCMAKE_CXX_FLAGS=-march=native \
+  -DCMAKE_C_FLAGS=-march=native
+cmake --build target/competitors/geogram --target geogram
+cmake -S benchmarks/competitors -B target/competitors/build \
+  -DGEOGRAM_ROOT="$PWD/$G" \
+  -DGEOGRAM_LIBRARY="$PWD/target/competitors/geogram/lib/libgeogram.so"
+cmake --build target/competitors/build --target bench_geogram_sphere
 
 python3 benchmarks/competitors/generate_points.py \
   target/competitors/data/fib-10k.f32 10k --dist fib
@@ -250,6 +264,34 @@ Limits: tiled-hull rejects duplicate sites and sites that do not surround the
 origin, keeps coincident vertices of cocircular sites separate, and cannot
 build a few cells without triangulating their tile. Peak RSS at 16 threads was
 14--25% below the crate's on uniform 1M, 4M and 10M.
+
+### Against Geogram and Fade2D
+
+Same host and rotated campaign; Geogram 1.10.3 (`1be32a4`), Fade2D 2.17.3
+regular mode. Median `construct_ms` over 7 (1M, one thread), 11 (1M, 16), 3 (4M,
+one) and 7 (4M, 16) rounds. Fade2D's licence stops at 1M sites.
+
+| Input | Threads | tiled-hull | voronoi-mesh | Fade2D | Geogram 2D | Geogram 3D |
+|---|---:|---:|---:|---:|---:|---:|
+| fib 1M | 1 | 414 | 548 | 491 | 723 | 1,151 |
+| uniform 1M | 1 | 460 | 755 | 643 | 748 | 1,178 |
+| fib 1M | 16 | 53 | 87 | 135 | serial | 294 |
+| uniform 1M | 16 | 63 | 111 | 182 | serial | 298 |
+| fib 4M | 1 | 1,625 | 2,224 | - | 3,249 | 4,911 |
+| uniform 4M | 1 | 1,829 | 3,162 | - | 3,413 | 5,095 |
+| fib 4M | 16 | 195 | 339 | - | serial | 1,248 |
+| uniform 4M | 16 | 198 | 428 | - | serial | 1,227 |
+
+On 1M fib, uniform and mega inputs, tiled-hull, both Geogram modes and Fade2D
+return the same topology fingerprint. They differ only on the exactly cocircular
+`stereo-grid`, where ties may break either way.
+
+Geogram has no spherical mode, so these are reductions. `geogram-3d` maintains
+tetrahedra for a surface problem and gets its insertion order from the adapter,
+centre first; it is a statement about this reduction, not Geogram's volumetric
+Delaunay. The libraries stop at a triangulation, while tiled-hull and
+voronoi-mesh times include the finished Voronoi cells. `total_ms` is dominated
+by each adapter's serial traversal and is not compared.
 
 ## August 2026 native Linux result
 

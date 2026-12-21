@@ -64,6 +64,21 @@ def commands(
             "--repeat",
             str(repeat),
         ],
+        # Geogram's 2D Delaunay is serial; it runs unthreaded in any campaign.
+        **{
+            f"geogram-{mode}": prefix
+            + [
+                str(ROOT / "target/competitors/build/bench_geogram_sphere"),
+                str(data),
+                "--mode",
+                mode,
+                "--threads",
+                str(1 if mode == "2d" else threads),
+                "--repeat",
+                str(repeat),
+            ]
+            for mode in ("2d", "3d")
+        },
         "cgal": prefix
         + [
             str(ROOT / "target/competitors/build/bench_cgal_sphere"),
@@ -260,6 +275,8 @@ def main() -> None:
             "s2-voronoi",
             "s2-voronoi-preprocess",
             "tiled-hull",
+            "geogram-2d",
+            "geogram-3d",
             "cgal",
             "qhull",
             "stripack",

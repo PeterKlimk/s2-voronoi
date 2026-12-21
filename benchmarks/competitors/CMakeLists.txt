@@ -55,3 +55,13 @@ if(FADE2D_ROOT)
   target_link_libraries(bench_fade2d_sphere PRIVATE "${FADE2D_LIBRARY}")
   target_compile_options(bench_fade2d_sphere PRIVATE -O3 -march=native -DNDEBUG)
 endif()
+
+set(GEOGRAM_ROOT "" CACHE PATH "Path to a Geogram source checkout")
+set(GEOGRAM_LIBRARY "" CACHE FILEPATH "Path to its built libgeogram")
+
+if(GEOGRAM_ROOT)
+  add_executable(bench_geogram_sphere geogram_sphere.cpp)
+  target_include_directories(bench_geogram_sphere PRIVATE "${GEOGRAM_ROOT}/src/lib")
+  target_link_libraries(bench_geogram_sphere PRIVATE "${GEOGRAM_LIBRARY}")
+  target_compile_options(bench_geogram_sphere PRIVATE -O3 -march=native -DNDEBUG)
+endif()
