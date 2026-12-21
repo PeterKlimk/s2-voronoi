@@ -27,18 +27,22 @@ stops at 1M), Geogram 1.10.3, PBBS `3932578`, delaunator 1, spade 2.
 
 | Input | Threads | tiled | Fade2D | delaunator | spade | CGAL | Triangle | Geogram | PBBS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| uniform | 1 | 411 | **334** | 464 | 525 | 533 | 615 | 716 | 1,841 |
-| clustered | 1 | 450 | **357** | 421 | 573 | 533 | 602 | 712 | - |
-| uniform | 16 | **46** | 132 | | | | | | 258 |
-| sunflower | 16 | **44** | 129 | | | | | | 224 |
-| clustered | 16 | **50** | 176 | | | | | | 233 |
-| uniform 4M | 16 | **166** | - | | | | | | 946 |
+| uniform | 1 | 339 | **334** | 464 | 525 | 533 | 615 | 716 | 1,841 |
+| clustered | 1 | 387 | **358** | 419 | 573 | 533 | 602 | 712 | - |
+| sunflower | 1 | 320 | 322 | **237** | - | - | - | - | - |
+| uniform | 16 | **43** | 133 | | | | | | 258 |
+| sunflower | 16 | **41** | 134 | | | | | | 224 |
+| clustered | 16 | **47** | 186 | | | | | | 233 |
+| uniform 4M | 16 | **155** | - | | | | | | 946 |
 
-Blank entries are serial codes. One-thread medians are over 3 rounds (PBBS: 1),
-16-thread over 9 (4M: 5).
+Blank entries are serial codes; `-` was not run. One-thread medians are over 3
+to 5 rounds (PBBS: 1), 16-thread over 9 (4M: 5).
 
-- tiled against Fade2D on uniform 1M at 1, 2, 4, 8 and 16 threads: 411/334,
-  213/321, 112/207, 64/147 and 46/132 ms.
+- A second call in the same process reuses warm memory: one-thread uniform is
+  then 304 for tiled and 314 for Fade2D, clustered 352 and 338.
+- tiled against Fade2D on uniform 1M at 1, 2, 4, 8 and 16 threads: 339/334,
+  177/318, 98/217, 58/147 and 43/133 ms.
+- At 100k uniform sites on one thread: delaunator 28, Fade2D 30, tiled 36 ms.
 - All codes but PBBS return the same triangles on uniform and clustered inputs.
   PBBS uses inexact predicates and ten artificial outer points in place of the
   convex hull, so it omits some boundary triangles.
@@ -48,3 +52,17 @@ Blank entries are serial codes. One-thread medians are over 3 rounds (PBBS: 1),
   codes that were merely not found.
 - Weakness: when a very large share of all sites is exactly cocircular, every
   certificate must examine all of them and the time becomes quadratic.
+
+## What tuning showed
+
+One-thread uniform 1M, best repeat in process, from 365 ms:
+
+- Loading only the foreign sites inside each margin, instead of whole 16-site
+  leaves, together with 20,000-site tiles: 316 ms. Extra insertions fell from
+  39% to 16%.
+- Inserting every 64th site, then every 8th, then the rest: 291 ms. Triangles
+  created per insertion fell from 7.4 to 6.2; about 6 is the floor.
+- Smaller margins lose. A triangle outside the margin needs a tree search,
+  which costs more than the insertion it saves.
+- Tiles of 40,000 sites save another 5% on one thread but balance worse on 16.
+  Choosing by thread count would make output order depend on the machine.
