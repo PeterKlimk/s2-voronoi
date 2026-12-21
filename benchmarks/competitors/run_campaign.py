@@ -55,6 +55,15 @@ def commands(
             "--repeat",
             str(repeat),
         ],
+        "tiled-hull": prefix
+        + [
+            "env",
+            f"RAYON_NUM_THREADS={threads}",
+            str(ROOT / "target/competitors/tiled-hull/release/bench-tiled-hull"),
+            str(data),
+            "--repeat",
+            str(repeat),
+        ],
         "cgal": prefix
         + [
             str(ROOT / "target/competitors/build/bench_cgal_sphere"),
@@ -235,7 +244,7 @@ def main() -> None:
     parser.add_argument(
         "--dist",
         choices=(
-            "fib", "uniform", "stereo-grid", "stereo-grid-jitter", "planar-grid"
+            "fib", "uniform", "mega", "clustered", "stereo-grid", "stereo-grid-jitter", "planar-grid"
         ),
         default="fib",
     )
@@ -250,6 +259,7 @@ def main() -> None:
         choices=(
             "s2-voronoi",
             "s2-voronoi-preprocess",
+            "tiled-hull",
             "cgal",
             "qhull",
             "stripack",

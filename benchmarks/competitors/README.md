@@ -14,6 +14,8 @@ duplicate triples.
 The backends deliberately span different algorithm families:
 
 - `bench_compare`: this crate's complete deduplicated spherical diagram.
+- `tiled-hull`: tiled parallel spherical Delaunay (3D convex hull) with exact
+  predicates, written for this harness; see the December 2026 result.
 - `bench_cgal_sphere`: CGAL incremental Delaunay triangulation on the sphere.
 - `bench_qhull_sphere`: Qhull 3D convex hull, dual to spherical Delaunay.
 - `bench-stripack-sphere`: classical incremental spherical Delaunay via STRIPACK.
@@ -40,6 +42,10 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --features tools \
 RUSTFLAGS="-C target-cpu=native" cargo build --release \
   --manifest-path benchmarks/competitors/stripack-runner/Cargo.toml \
   --target-dir target/competitors/stripack
+
+RUSTFLAGS="-C target-cpu=native" cargo build --release \
+  --manifest-path benchmarks/competitors/tiled-hull/Cargo.toml \
+  --target-dir target/competitors/tiled-hull
 
 # Pins Vortex commit 3d59c66, applies the documented headless/libMeshb-v8
 # compatibility patch, and builds a native adapter with capacity for 16 workers.
@@ -184,6 +190,44 @@ python3 benchmarks/competitors/analyze_campaign.py \
 python3 benchmarks/competitors/analyze_campaign.py \
   target/competitors/results/fib-t1.csv --metric total_ms
 ```
+
+## December 2026: tiled hull beats local clipping
+
+`tiled-hull` answers the harness's question against this crate. It hulls the
+sites and reads the diagram off the facets: a facet normal is a Voronoi vertex,
+so each vertex is computed once rather than by all three of its cells, and the
+in-circle test is one dot product with a cached plane. Tiles are ranges of a
+Hilbert order plus a halo. Every facet of an own site is certified against all
+sites, and exact predicates with id-based tie-breaking make tiles agree on
+shared facets, so there is no reconciliation or repair stage.
+
+Medians of rotated, pinned, one-build-per-process rounds on the Ryzen 5900XT
+host, against `agent/chord-keys` (`8aece3d`), preprocessing disabled. The host
+was lightly loaded. Both return shared f32 vertices and ordered cells.
+
+| Input | Threads | Rounds | voronoi-mesh | tiled-hull | Speedup |
+|---|---:|---:|---:|---:|---:|
+| fib 1M | 1 | 5 | 553 ms | 494 ms | 1.12x |
+| fib 1M | 16 | 11 | 94 ms | 77 ms | 1.21x |
+| fib 4M | 1 | 5 | 2,266 ms | 1,799 ms | 1.26x |
+| fib 4M | 16 | 11 | 348 ms | 228 ms | 1.53x |
+| uniform 1M | 1 | 5 | 763 ms | 548 ms | 1.39x |
+| uniform 1M | 16 | 11 | 110 ms | 90 ms | 1.22x |
+| uniform 4M | 1 | 5 | 3,166 ms | 2,003 ms | 1.58x |
+| uniform 4M | 16 | 11 | 449 ms | 243 ms | 1.85x |
+| uniform 10M | 16 | 5 | 1,258 ms | 851 ms | 1.48x |
+| clustered 1M | 16 | 7 | 192 ms | 87 ms | 2.21x |
+| mega 1M | 16 | 7 | 1,151 ms | 82 ms | 14.0x |
+
+`--verify` audits only the finished cells: Euler count, loop connectivity,
+vertex position, and an exact in-circle test across every edge. All inputs
+above pass, as do exactly cocircular grids. `--compare-crate` runs the same
+audit on this crate.
+
+Limits: tiled-hull uses about 1.3--1.5x the memory at 1M sites and above
+(except on mega), rejects duplicate sites and sites that do not surround the
+origin, keeps coincident vertices of cocircular sites separate, and cannot
+build a few cells without triangulating their tile.
 
 ## August 2026 native Linux result
 

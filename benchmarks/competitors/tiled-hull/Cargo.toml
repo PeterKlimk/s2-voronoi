@@ -1,0 +1,13 @@
+[package]
+name = "bench-tiled-hull"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rayon = "1.12"
+robust = "1.2"
+# Only for `--compare-crate`, which audits both outputs with the same verifier.
+voronoi-mesh = { path = "../../.." }

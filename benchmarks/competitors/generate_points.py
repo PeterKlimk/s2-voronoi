@@ -29,6 +29,38 @@ def uniform(n: int, seed: int) -> np.ndarray:
     radius = np.sqrt(1.0 - z * z)
     return np.column_stack((radius * np.cos(theta), z, radius * np.sin(theta)))
 
+def cap_points(centers: np.ndarray, radii: np.ndarray, rng) -> np.ndarray:
+    r = radii * np.sqrt(rng.uniform(0.0, 1.0, len(centers)))
+    theta = rng.uniform(0.0, 2.0 * np.pi, len(centers))
+    helper = np.where(np.abs(centers[:, :1]) < 0.9, [[1.0, 0.0, 0.0]], [[0.0, 1.0, 0.0]])
+    t1 = np.cross(centers, helper)
+    t1 /= np.linalg.norm(t1, axis=1, keepdims=True)
+    t2 = np.cross(centers, t1)
+    points = centers + t1 * (r * np.cos(theta))[:, None] + t2 * (r * np.sin(theta))[:, None]
+    return points / np.linalg.norm(points, axis=1, keepdims=True)
+
+
+def mega(n: int, seed: int) -> np.ndarray:
+    """80% of sites in one 0.05 rad cap, as in bench_voronoi."""
+    bulk = int(n * 0.8)
+    rng = np.random.default_rng(seed + 1)
+    center = np.tile([[0.0, 0.0, 1.0]], (bulk, 1))
+    return np.vstack((uniform(n - bulk, seed), cap_points(center, np.full(bulk, 0.05), rng)))
+
+
+def clustered(n: int, seed: int) -> np.ndarray:
+    """90% in n/1000 caps of log-uniform radius, as in bench_voronoi."""
+    rng = np.random.default_rng(seed + 1)
+    count = max(n // 1000, 1)
+    centers = uniform(count, seed + 2)
+    radii = 0.005 * 20.0 ** rng.uniform(0.0, 1.0, count)
+    pick = rng.integers(0, count, n)
+    points = cap_points(centers[pick], radii[pick], rng)
+    background = rng.uniform(0.0, 1.0, n) < 0.1
+    points[background] = uniform(n, seed + 3)[background]
+    return points
+
+
 def stereographic_grid(n: int, seed: int, jitter: bool) -> np.ndarray:
     """Map a planar raster back to S2 with the north pole as projection pole."""
     count = n - 1
@@ -95,6 +127,8 @@ def main() -> None:
         choices=(
             "fib",
             "uniform",
+            "mega",
+            "clustered",
             "stereo-grid",
             "stereo-grid-jitter",
             "planar-grid",
@@ -108,6 +142,10 @@ def main() -> None:
         points = fibonacci(args.count)
     elif args.dist == "uniform":
         points = uniform(args.count, args.seed)
+    elif args.dist == "mega":
+        points = mega(args.count, args.seed)
+    elif args.dist == "clustered":
+        points = clustered(args.count, args.seed)
     elif args.dist == "planar-grid":
         points = planar_grid(args.count)
     else:
