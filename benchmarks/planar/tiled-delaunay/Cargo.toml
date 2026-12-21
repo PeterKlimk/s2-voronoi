@@ -1,0 +1,14 @@
+[package]
+name = "bench-tiled-delaunay"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rayon = "1.12"
+robust = "1.2"
+# Contenders, used only by the `rust-contenders` binary.
+delaunator = "1.0"
+spade = "2"
