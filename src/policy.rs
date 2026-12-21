@@ -151,7 +151,7 @@ pub(crate) const DEFAULT_PACKED_CHUNK0_SIZE: usize = 16;
 pub(crate) const DEFAULT_PACKED_CHUNK_SIZE: usize = 8;
 
 /// Target size for the packed "hi" candidate list before selection gets expensive.
-pub(crate) const PACKED_HI_BUDGET: usize = 32;
+pub(crate) const PACKED_HI_BUDGET: usize = 28;
 /// After occupancy feedback has selected a finer spatial grid, large same-cell
 /// groups amortize a wider eager prefix across many queries. Tie both sides of
 /// that trade to the existing dense-band work unit instead of adding an

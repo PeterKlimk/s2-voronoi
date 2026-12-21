@@ -813,6 +813,11 @@ modules without making the non-obvious code shape look accidental.
   Fibonacci/uniform, one thread), -3.5%/-6.6% (4M/10M uniform, 16 threads), -7.4% (1M clustered),
   and -76.6% (1M `mega`, 16 threads; 6.0 s to 1.3 s). The host was busy: small cycle changes,
   including +3.2% on 4M Fibonacci at 16 threads, are unresolved. Keep every bound's slack relative.
+- **First-pass candidate budget 28.** Re-swept after squared-chord ranking (paired native counters,
+  Ryzen 5900XT, 11 pairs at 1M/1T and 15 at 4M/16T, against 32). Budget 28 changed Fibonacci
+  instructions by -1.7% and cycles by -2.1%/-2.3%, with uniform neutral (-0.2%/-0.0% instructions).
+  Smaller budgets help Fibonacci more (24: -3.3%) but send too many uniform queries to the tail
+  (+0.8%/+1.2% instructions, about +4% branches); 40 is worse on both.
 - **Fallback termination.** The spherical fallback uses the same security-radius certificate as the
   gnomonic builder while its polygon is real-bounded and inside the generator hemisphere. It
   previously never terminated, so twelve high-degree cells on `mega` 500k each replayed all 492k
