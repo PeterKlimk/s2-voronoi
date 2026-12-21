@@ -313,8 +313,42 @@ impl FallbackBuilder {
     }
 
     #[inline]
-    pub(crate) fn can_terminate(&mut self, _min_unseen_dist_sq: f32) -> bool {
-        false
+    pub(crate) fn can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool {
+        self.termination_threshold()
+            .is_some_and(|threshold| min_unseen_dist_sq as f64 > threshold)
+    }
+
+    /// Security-radius threshold in squared-chord space, or `None` while the
+    /// polygon still has synthetic edges or reaches the generator hemisphere.
+    ///
+    /// Inside the hemisphere the convex polygon is contained in the cap
+    /// through its farthest vertex, so the gnomonic certificate applies
+    /// unchanged. Without this a single high-degree cell would replay every
+    /// remaining site.
+    pub(super) fn termination_threshold(&self) -> Option<f64> {
+        if self.poly.vertices.len() < 3
+            || self
+                .poly
+                .edge_planes
+                .iter()
+                .any(|&plane| plane >= self.constraints.len())
+        {
+            return None;
+        }
+        let generator_len_sq = self.generator.length_squared();
+        let mut max_sin_sq = 0.0f64;
+        for vertex in &self.poly.vertices {
+            if self.generator.dot(vertex.position) <= 0.0 {
+                return None;
+            }
+            let sin_sq = self.generator.cross(vertex.position).length_squared()
+                / (generator_len_sq * vertex.position.length_squared());
+            if !sin_sq.is_finite() {
+                return None;
+            }
+            max_sin_sq = max_sin_sq.max(sin_sq);
+        }
+        Some(security_chord_sq(max_sin_sq.sqrt()))
     }
 }
 

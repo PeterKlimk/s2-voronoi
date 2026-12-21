@@ -308,14 +308,19 @@ impl FallbackBuilder {
             neighbor_slot,
             neighbor,
         );
-        let plane_idx = self.constraints.len();
-        self.constraints.push(constraint);
-        let constraint = &self.constraints[plane_idx];
-        let nominally_redundant = self
+        // A nominal halfspace that contains every vertex contains the convex
+        // polygon, so it cannot become active after later clipping either.
+        if self
             .poly
             .vertices
             .iter()
-            .all(|vertex| constraint.normal.dot(vertex.position) >= 0.0);
+            .all(|vertex| constraint.normal.dot(vertex.position) >= 0.0)
+        {
+            return FallbackClipDisposition::Redundant;
+        }
+        let plane_idx = self.constraints.len();
+        self.constraints.push(constraint);
+        let constraint = &self.constraints[plane_idx];
         let clipped =
             Self::clip_poly_with_constraint(&self.poly, constraint, plane_idx, &self.constraints);
         if clipped.len() == self.poly.len()
@@ -328,18 +333,11 @@ impl FallbackBuilder {
                     a.position.dot(b.position) >= crate::tolerances::FALLBACK_DEDUP_DOT as f64
                 })
         {
-            if nominally_redundant {
-                // The nominal halfspace contains the convex polygon, so this
-                // constraint cannot become active after later clipping.
-                self.constraints.pop();
-                FallbackClipDisposition::Redundant
-            } else {
-                // The tolerance is an uncertainty band around the nominal
-                // great circle, not permission to forget that constraint.
-                // It has no incremental edge yet, but extraction's candidate
-                // scan sees the retained plane and can reconstruct it.
-                FallbackClipDisposition::RetainedUnchanged
-            }
+            // The tolerance is an uncertainty band around the nominal great
+            // circle, not permission to forget that constraint. It has no
+            // incremental edge yet, but extraction's candidate scan sees the
+            // retained plane and can reconstruct it.
+            FallbackClipDisposition::RetainedUnchanged
         } else {
             self.poly = clipped;
             FallbackClipDisposition::Changed

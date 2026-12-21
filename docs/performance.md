@@ -808,11 +808,15 @@ modules without making the non-obvious code shape look accidental.
   `mega` 1M the 32 nearest sites share about three distinct dots, and the absolute dot pads exceed
   the whole security region. That, not certificate depth, caused the dense-cap candidate inflation
   (500k median 88 candidates per cell; 9 with squared chords). Raw distance bits are also simpler
-  keys, so ordinary inputs do not pay for it. Together with fallback termination, paired
+  keys, so ordinary inputs do not pay for it. Together with fallback termination below, paired
   native counters on the Ryzen 5900XT against `e37475d` changed instructions by -1.2%/-2.1% (1M
   Fibonacci/uniform, one thread), -3.5%/-6.6% (4M/10M uniform, 16 threads), -7.4% (1M clustered),
   and -76.6% (1M `mega`, 16 threads; 6.0 s to 1.3 s). The host was busy: small cycle changes,
   including +3.2% on 4M Fibonacci at 16 threads, are unresolved. Keep every bound's slack relative.
+- **Fallback termination.** The spherical fallback uses the same security-radius certificate as the
+  gnomonic builder while its polygon is real-bounded and inside the generator hemisphere. It
+  previously never terminated, so twelve high-degree cells on `mega` 500k each replayed all 492k
+  sites.
 - **Numeric backend and grid policy.** The stable `wide` backend matched the retired nightly
   `portable_simd` path within roughly 1–2% on the June 2026 Ryzen 3600 campaign while preserving
   backend fingerprints. On the same reference family, query-grid density 24 beat 16 by 4.8–7.1%

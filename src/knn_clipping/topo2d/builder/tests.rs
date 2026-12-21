@@ -1218,3 +1218,63 @@ fn extraction_ignores_padding_but_rejects_each_invalid_live_lane() {
         poly.us[i] = old;
     }
 }
+
+/// Brute-force soundness of the fallback security radius: once it accepts a
+/// bound, no site at or beyond that bound may change the polygon.
+#[test]
+fn fallback_termination_is_sound_and_refuses_unbounded_or_wide_cells() {
+    let g = Vec3::new(0.36, -0.48, 0.8).normalize();
+    for theta in [1.0e-4f64, 1.0e-2, 0.3, 0.7] {
+        let gd = g.as_dvec3().normalize();
+        let axis = gd.any_orthonormal_vector();
+        let axis2 = gd.cross(axis);
+        let site = |radius: f64, phi: f64| {
+            let dir = axis * phi.cos() + axis2 * phi.sin();
+            canonicalize_test_candidate(gd * radius.cos() + dir * radius.sin())
+        };
+        let mut points = vec![g];
+        let mut builder = Topo2DBuilder::new(0, g);
+        for k in 0..7 {
+            // Uneven ring, so the farthest vertex dominates.
+            let radius = 2.0 * theta * (1.0 + 0.15 * (k % 3) as f64);
+            let p = site(radius, k as f64 * std::f64::consts::TAU / 7.0);
+            points.push(p);
+            builder.clip_with_slot(k + 1, k as u32 + 1, p).unwrap();
+        }
+        assert!(builder.try_enter_fallback(&points, BuilderFallbackTrigger::ProjectionLimit));
+        assert!(!builder.can_terminate(0.0));
+        let threshold = builder.as_fallback().termination_threshold().unwrap();
+        let boundary = 2.0 * (0.5 * threshold.sqrt()).min(1.0).asin();
+
+        let mut accepted = 0;
+        for step in 0..720 {
+            let phi = step as f64 * std::f64::consts::TAU / 720.0;
+            for scale in [0.999, 1.0, 1.000_01, 1.001, 1.1] {
+                let h = site(boundary * scale, phi);
+                if !builder.can_terminate(crate::fp::dist_sq3_f32(g.x, g.y, g.z, h.x, h.y, h.z)) {
+                    continue;
+                }
+                accepted += 1;
+                let normal = super::FallbackConstraint::from_neighbor(gd, 99, 99, h).normal;
+                assert!(
+                    builder
+                        .as_fallback()
+                        .poly
+                        .vertices
+                        .iter()
+                        .all(|v| normal.dot(v.position) >= 0.0),
+                    "theta={theta} phi={phi} scale={scale}"
+                );
+            }
+        }
+        assert!(accepted > 720, "theta={theta}: certificate must be usable");
+    }
+
+    // Two constraints leave synthetic bounding edges: never terminate.
+    let points = [g, Vec3::X, Vec3::Y];
+    let mut open = Topo2DBuilder::new(0, g);
+    open.clip_with_slot(1, 1, points[1]).unwrap();
+    open.clip_with_slot(2, 2, points[2]).unwrap();
+    assert!(open.try_enter_fallback(&points, BuilderFallbackTrigger::ProjectionLimit));
+    assert!(!open.can_terminate(4.0));
+}
