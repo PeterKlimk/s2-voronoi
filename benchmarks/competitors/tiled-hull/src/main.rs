@@ -62,10 +62,7 @@ fn main() -> Result<(), String> {
             .with_preprocess_mode(voronoi_mesh::PreprocessMode::Disabled);
         let d = voronoi_mesh::compute_with(&sites, config).map_err(|e| e.to_string())?;
         let verts: Vec<[f32; 3]> = d.vertices().iter().map(|v| [v.x(), v.y(), v.z()]).collect();
-        let cells: Vec<Vec<u32>> = d
-            .iter_cells()
-            .map(|c| c.vertex_indices.to_vec())
-            .collect();
+        let cells: Vec<Vec<u32>> = d.iter_cells().map(|c| c.vertex_indices.to_vec()).collect();
         println!(
             "AUDIT s2-voronoi {:?}",
             audit(&sites, &verts, |i| cells[i].clone())
