@@ -16,6 +16,16 @@ pub fn dot(a: P2, b: P2) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
 
+/// Unchecked access for indices that a `Mesh` made itself.
+///
+/// # Safety
+/// `i` must be in bounds.
+#[inline(always)]
+pub unsafe fn at<T>(s: &[T], i: u32) -> &T {
+    debug_assert!((i as usize) < s.len());
+    s.get_unchecked(i as usize)
+}
+
 fn c(p: P2) -> Coord<f64> {
     Coord { x: p[0], y: p[1] }
 }
@@ -26,6 +36,18 @@ pub fn orient(a: P2, b: P2, q: P2) -> f64 {
 /// Exact: positive when `q` is inside the circle of counterclockwise `t`.
 pub fn in_circle(t: [P2; 3], q: P2) -> f64 {
     incircle(c(t[0]), c(t[1]), c(t[2]), c(q))
+}
+
+#[cold]
+#[inline(never)]
+fn turns_left(p: &[P2], v: [u32; 3]) -> bool {
+    let [x, y, z] = v.map(|i| p[i as usize]);
+    orient(x, y, z) > 0.0
+}
+
+#[inline]
+fn round_up(m: f64) -> f32 {
+    ((m * (1.0 + 1e-6)) as f32).max(1e-30)
 }
 
 /// A triangle, or a ghost whose finite edge is on the convex hull.
@@ -44,32 +66,48 @@ pub struct Tri {
 }
 
 impl Tri {
-    /// `None` if a finite triangle is not strictly counterclockwise.
+    /// Placeholder to be overwritten by `set`.
+    pub const EMPTY: Self = Tri {
+        n: [0.0; 3],
+        m: 0.0,
+        v: [0; 3],
+        a: [0; 3],
+    };
+
+    /// Make this the triangle `v` with links `a`, given the offsets `b` and `c`
+    /// of `v[1]` and `v[2]` from `v[0]`. False if a finite triangle is not
+    /// strictly counterclockwise.
+    ///
+    /// Fields are stored one by one, in place. Returning a `Tri` by value has it
+    /// assembled on the stack and copied by wide loads that cannot be forwarded
+    /// from the narrow stores, which made insertion a quarter slower.
     #[inline]
-    pub fn new(p: &[P2], v: [u32; 3], a: [u32; 3]) -> Option<Self> {
-        let o = p[v[0] as usize];
-        let up = |m: f64| ((m * (1.0 + 1e-6)) as f32).max(1e-30);
+    pub fn set(&mut self, p: &[P2], v: [u32; 3], a: [u32; 3], b: P2, c: P2) -> bool {
+        [self.v[0], self.v[1], self.v[2]] = v;
+        [self.a[0], self.a[1], self.a[2]] = a;
         if v[1] == INF || v[2] == INF {
-            let e = if v[2] == INF {
-                sub(p[v[1] as usize], o)
-            } else {
-                sub(o, p[v[2] as usize])
-            };
-            let m = -up(e[0].abs().max(e[1].abs()));
-            let n = [-e[1], e[0], 0.0];
-            return Some(Tri { n, m, v, a });
+            self.set_ghost(b, c);
+            return true;
         }
-        let (pb, pc) = (p[v[1] as usize], p[v[2] as usize]);
-        let (b, c) = (sub(pb, o), sub(pc, o));
         let (bl, cl) = (dot(b, b), dot(c, c));
         let m = (b[0].abs().max(b[1].abs())).max(c[0].abs().max(c[1].abs()));
         let area = b[0] * c[1] - b[1] * c[0];
-        if area <= 1e-15 * m * m && orient(o, pb, pc) <= 0.0 {
-            return None;
+        if area <= 1e-15 * m * m && !turns_left(p, v) {
+            return false;
         }
-        let n = [bl * c[1] - b[1] * cl, b[0] * cl - bl * c[0], -area];
-        let m = up(m);
-        Some(Tri { n, m, v, a })
+        self.n[0] = bl * c[1] - b[1] * cl;
+        self.n[1] = b[0] * cl - bl * c[0];
+        self.n[2] = -area;
+        self.m = round_up(m);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_ghost(&mut self, b: P2, c: P2) {
+        let e = if self.v[2] == INF { b } else { [-c[0], -c[1]] };
+        self.m = -round_up(e[0].abs().max(e[1].abs()));
+        self.n = [-e[1], e[0], 0.0];
     }
 
     #[inline]
@@ -83,7 +121,8 @@ impl Tri {
     /// this sum contributes at most 64u m^2 r (m + r), or 4u m r for a ghost.
     #[inline]
     pub fn value(&self, p: &[P2], q: P2) -> (f64, f64) {
-        let d = sub(q, p[(self.v[0] & !DEAD) as usize]);
+        // SAFETY: `v[0]` is a finite vertex of the mesh that owns `p`.
+        let d = sub(q, unsafe { *at(p, self.v[0] & !DEAD) });
         let r = d[0].abs() + d[1].abs();
         let m = self.m as f64;
         let s = self.n[0] * d[0] + self.n[1] * d[1];
@@ -163,6 +202,15 @@ impl Tri {
         Some((c, dot(c, c).sqrt() * grow))
     }
 
+    /// Whether the circle's squared diameter is surely at most `d2`. This is
+    /// `circle` without the root and division; false if at all flat.
+    #[inline]
+    pub fn diameter_within(&self, d2: f64) -> bool {
+        let (m, area) = (self.m as f64, -self.n[2]);
+        let nn = self.n[0] * self.n[0] + self.n[1] * self.n[1];
+        area > 1e-6 * m * m && d2 * area * area >= 1.0025 * nn
+    }
+
     /// Upper bound on the conflict value within `r` of offset `d` from `v[0]`,
     /// by the tangent there. Unlike the circle, it stays sharp as triangles
     /// flatten, and it is exact in form for ghosts.
@@ -176,17 +224,49 @@ impl Tri {
     }
 }
 
+/// One Hilbert step over 4 bits of each coordinate: by orientation, then
+/// `x << 4 | y`, giving `next orientation << 8 | 8 key bits`.
+const STEP: [[u16; 256]; 4] = {
+    let mut table = [[0; 256]; 4];
+    let mut i = 0;
+    while i < 1024 {
+        let (mut key, mut swap, mut flip) = (0, (i >> 8) & 1, i >> 9);
+        let mut bit = 4;
+        while bit > 0 {
+            bit -= 1;
+            let (bx, by) = ((i >> (4 + bit)) & 1, (i >> bit) & 1);
+            let t = (bx ^ by) & swap;
+            let (bx, by) = (bx ^ t ^ flip, by ^ t ^ flip);
+            key = (key << 2) | ((3 * bx) ^ by);
+            flip ^= bx & (by ^ 1);
+            swap ^= by ^ 1;
+        }
+        table[i >> 8][i & 255] = ((flip << 1 | swap) << 8 | key) as u16;
+        i += 1;
+    }
+    table
+};
+
 /// 32-bit Hilbert index of 16-bit grid coordinates.
 #[inline]
 pub fn hilbert(x: u32, y: u32) -> u32 {
-    let (mut key, mut swap, mut flip) = (0u32, 0u32, 0u32);
-    for bit in (0..16).rev() {
-        let (bx, by) = ((x >> bit) & 1, (y >> bit) & 1);
-        let t = (bx ^ by) & swap;
-        let (bx, by) = (bx ^ t ^ flip, by ^ t ^ flip);
-        key = (key << 2) | ((3 * bx) ^ by);
-        flip ^= bx & (by ^ 1);
-        swap ^= by ^ 1;
+    let (mut key, mut state) = (0, 0);
+    for shift in [12, 8, 4, 0] {
+        let cell = ((x >> shift) & 15) << 4 | ((y >> shift) & 15);
+        let step = STEP[state & 3][cell as usize] as u32;
+        key = key << 8 | (step & 255);
+        state = (step >> 8) as usize;
     }
     key
+}
+
+#[test]
+fn hilbert_visits_neighbouring_cells() {
+    let mut cells: Vec<_> = (0..1u32 << 16)
+        .map(|i| (hilbert(i >> 8, i & 255), (i >> 8) as i32, (i & 255) as i32))
+        .collect();
+    cells.sort_unstable();
+    for w in cells.windows(2) {
+        assert_eq!((w[0].1 - w[1].1).abs() + (w[0].2 - w[1].2).abs(), 1);
+    }
 }

@@ -27,22 +27,33 @@ stops at 1M), Geogram 1.10.3, PBBS `3932578`, delaunator 1, spade 2.
 
 | Input | Threads | tiled | Fade2D | delaunator | spade | CGAL | Triangle | Geogram | PBBS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| uniform | 1 | 339 | **334** | 464 | 525 | 533 | 615 | 716 | 1,841 |
-| clustered | 1 | 387 | **358** | 419 | 573 | 533 | 602 | 712 | - |
-| sunflower | 1 | 320 | 322 | **237** | - | - | - | - | - |
-| uniform | 16 | **43** | 133 | | | | | | 258 |
-| sunflower | 16 | **41** | 134 | | | | | | 224 |
-| clustered | 16 | **47** | 186 | | | | | | 233 |
-| uniform 4M | 16 | **155** | - | | | | | | 946 |
+| uniform | 1 | **273** | 359 | 530 | 525 | 533 | 615 | 716 | 1,841 |
+| sunflower | 1 | **232** | 329 | 242 | - | - | - | - | - |
+| clustered | 1 | **281** | 361 | 423 | 573 | 533 | 602 | 712 | - |
+| uniform 4M | 1 | **1,059** | - | 2,462 | - | - | - | - | - |
+| sunflower 4M | 1 | **1,051** | - | 1,239 | - | - | - | - | - |
+| uniform | 16 | **46** | 159 | | | | | | 258 |
+| sunflower | 16 | **39** | 143 | | | | | | 224 |
+| clustered | 16 | **55** | 204 | | | | | | 233 |
+| uniform 4M | 16 | **193** | - | | | | | | 946 |
 
-Blank entries are serial codes; `-` was not run. One-thread medians are over 3
-to 5 rounds (PBBS: 1), 16-thread over 9 (4M: 5).
+Blank entries are serial codes; `-` was not run. The first three code columns
+are the latest campaign: 9 rounds at 1M on one thread, 11 on 16, 3 and 7 at 4M.
+The others are from an earlier, quieter one. Other programs were using the
+machine during the latest, which mostly shows in the 16-thread rows.
 
-- A second call in the same process reuses warm memory: one-thread uniform is
-  then 304 for tiled and 314 for Fade2D, clustered 352 and 338.
-- tiled against Fade2D on uniform 1M at 1, 2, 4, 8 and 16 threads: 339/334,
-  177/318, 98/217, 58/147 and 43/133 ms.
-- At 100k uniform sites on one thread: delaunator 28, Fade2D 30, tiled 36 ms.
+Small inputs on one thread, 15 rounds. delaunator is best at 10k throughout and
+at 100k on sunflower; its sort benefits from that input arriving in radial order.
+
+| Input | tiled | Fade2D | delaunator |
+|---|---:|---:|---:|
+| uniform 10k | 3.3 | 3.3 | **2.5** |
+| sunflower 10k | 3.2 | 3.2 | **1.9** |
+| clustered 10k | 3.3 | 3.2 | **2.5** |
+| uniform 100k | **29.5** | 35.2 | 38.2 |
+| sunflower 100k | 28.0 | 32.8 | **20.5** |
+| clustered 100k | 36.6 | **34.8** | **34.8** |
+
 - All codes but PBBS return the same triangles on uniform and clustered inputs.
   PBBS uses inexact predicates and ten artificial outer points in place of the
   convex hull, so it omits some boundary triangles.
@@ -66,3 +77,17 @@ One-thread uniform 1M, best repeat in process, from 365 ms:
   which costs more than the insertion it saves.
 - Tiles of 40,000 sites save another 5% on one thread but balance worse on 16.
   Choosing by thread count would make output order depend on the machine.
+
+A second pass aimed at one thread, from 320 to 232 ms on sunflower 1M:
+
+- Results are written to their final place as soon as all earlier tiles are
+  counted, and the buffers reused. A triangle shared between tiles belongs to
+  the earliest, so nothing waits on a later tile. Workers must take tiles in
+  order; Rayon's own splitting made 16 threads 10% slower.
+- Triangles are built in place. Returning them by value had them assembled on
+  the stack and copied with wide loads that stall on the narrow stores. Whether
+  that happened depended on inlining and moved total time by 20%.
+- Halo queries run once per 8 leaves, Hilbert keys use a table, certificates
+  avoid the root and division, and histograms scale with the input.
+- Rejected: transparent huge pages (from 25% faster to 90% slower, by input and
+  code) and LTO (no gain once triangles are built in place).

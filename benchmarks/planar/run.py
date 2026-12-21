@@ -46,6 +46,6 @@ for data in a.inputs:
         cold, warm = zip(*r)
         same = "" if topology[b] == topology[a.backends[0]] else "  different topology"
         print(
-            f"  {b:11s}{statistics.median(cold):8.0f} /{statistics.median(warm):6.0f}"
+            f"  {b:11s}{statistics.median(cold):8.1f} /{statistics.median(warm):7.1f}"
             f"   cold range {min(cold):.0f}-{max(cold):.0f}{same}"
         )

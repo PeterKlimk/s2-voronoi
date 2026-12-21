@@ -9,7 +9,6 @@ pub struct Mesh {
     /// Triangles created by the most recent insertion.
     pub fresh: Vec<u32>,
     last: u32,
-    dead: Vec<u32>,
     stack: Vec<u32>,
     horizon: Vec<(u32, u32, u32)>,
 }
@@ -36,9 +35,14 @@ impl Mesh {
             (b, c) = (c, b);
         }
         for v in [[a, b, c], [b, a, INF], [c, b, INF], [a, c, INF]] {
-            let Some(t) = Tri::new(p, v, [0; 3]) else {
-                return false;
+            let spoke = |x: u32| match x {
+                INF => [0.0; 2],
+                x => sub(p[x as usize], p[v[0] as usize]),
             };
+            let mut t = Tri::EMPTY;
+            if !t.set(p, v, [0; 3], spoke(v[1]), spoke(v[2])) {
+                return false;
+            }
             self.tri.push(t);
         }
         for i in 0..12 {
@@ -57,7 +61,8 @@ impl Mesh {
 
     #[inline]
     fn sees(&self, t: u32, i: usize) -> bool {
-        self.tri[t as usize].sees(&self.p, &self.gid, self.p[i], self.gid[i])
+        // SAFETY: callers pass live triangles.
+        unsafe { at(&self.tri, t) }.sees(&self.p, &self.gid, self.p[i], self.gid[i])
     }
 
     /// Walk to a triangle in conflict with point `i`. Inexact steering is
@@ -70,7 +75,8 @@ impl Mesh {
             if self.sees(t, i) {
                 return Some(t);
             }
-            let tri = &self.tri[t as usize];
+            // SAFETY: links and finite vertices always refer to existing entries.
+            let tri = unsafe { at(&self.tri, t) };
             let mut next = 3;
             if tri.is_ghost() {
                 next = self.around_hull(tri, q, from);
@@ -78,8 +84,8 @@ impl Mesh {
                 let mut best = 0.0;
                 for e in 0..3u32 {
                     if e != from {
-                        let x = self.p[tri.v[e as usize] as usize];
-                        let y = self.p[tri.v[(e as usize + 1) % 3] as usize];
+                        let x = unsafe { *at(&self.p, tri.v[e as usize]) };
+                        let y = unsafe { *at(&self.p, tri.v[(e as usize + 1) % 3]) };
                         let (u, w) = (sub(y, x), sub(q, x));
                         let s = u[0] * w[1] - u[1] * w[0];
                         if s < best {
@@ -130,50 +136,59 @@ impl Mesh {
             return false;
         };
         let (q, g) = (self.p[i], self.gid[i]);
-        self.dead.clear();
+        self.fresh.clear();
         self.horizon.clear();
         let first = &mut self.tri[t as usize];
         self.stack.extend([first.a[2], first.a[1], first.a[0]]);
         first.v[0] |= DEAD;
-        self.dead.push(t);
+        self.fresh.push(t);
         // Depth-first in edge order, so the horizon comes out as a CCW loop.
-        while let Some(h) = self.stack.pop() {
-            let (t, e) = ((h >> 2) as usize, (h & 3) as usize);
-            let tri = &self.tri[t];
-            if tri.v[0] & DEAD != 0 {
-                continue;
-            }
-            if tri.sees(&self.p, &self.gid, q, g) {
-                self.stack.extend([tri.a[(e + 2) % 3], tri.a[(e + 1) % 3]]);
-                self.tri[t].v[0] |= DEAD;
-                self.dead.push(t as u32);
-            } else {
-                self.horizon.push((h, tri.v[(e + 1) % 3], tri.v[e]));
+        while let Some(mut h) = self.stack.pop() {
+            loop {
+                let e = (h & 3) as usize;
+                // SAFETY: links always refer to existing triangles.
+                let tri = unsafe { self.tri.get_unchecked_mut((h >> 2) as usize) };
+                if tri.v[0] & DEAD != 0 {
+                    break;
+                }
+                if !tri.sees(&self.p, &self.gid, q, g) {
+                    self.horizon.push((h, tri.v[(e + 1) % 3], tri.v[e]));
+                    break;
+                }
+                tri.v[0] |= DEAD;
+                self.fresh.push(h >> 2);
+                self.stack.push(tri.a[(e + 2) % 3]);
+                h = tri.a[(e + 1) % 3];
             }
         }
+        // A cavity of k triangles has k + 2 sides, so its storage is all reused.
         let m = self.horizon.len();
-        if m < 3 {
+        if m < 3 || self.fresh.len() > m {
             return false;
         }
-        self.fresh.clear();
-        self.fresh
-            .extend_from_slice(&self.dead[..self.dead.len().min(m)]);
         while self.fresh.len() < m {
             self.fresh.push(self.tri.len() as u32);
-            self.tri.push(self.tri[0]);
+            self.tri.push(Tri::EMPTY);
         }
+        // Consecutive triangles share a spoke, so each is computed once.
+        let spoke = |v: u32| match v {
+            INF => [0.0; 2],
+            // SAFETY: a finite vertex of an existing triangle.
+            v => sub(unsafe { *at(&self.p, v) }, q),
+        };
         let mut prev = self.fresh[m - 1];
-        for j in 0..m {
-            let (h, a, b) = self.horizon[j];
+        let mut from = spoke(self.horizon[0].1);
+        for (j, &(h, a, b)) in self.horizon.iter().enumerate() {
             let me = self.fresh[j];
             let next = self.fresh[if j + 1 == m { 0 } else { j + 1 }];
             let adj = [4 * prev + 2, h, 4 * next];
-            let Some(t) = Tri::new(&self.p, [i as u32, a, b], adj) else {
+            let to = spoke(b);
+            if !self.tri[me as usize].set(&self.p, [i as u32, a, b], adj, from, to) {
                 return false;
-            };
-            self.tri[me as usize] = t;
+            }
             self.tri[(h >> 2) as usize].a[(h & 3) as usize] = 4 * me + 1;
             prev = me;
+            from = to;
         }
         self.last = self.fresh[0];
         true

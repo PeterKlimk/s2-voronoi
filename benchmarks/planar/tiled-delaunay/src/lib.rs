@@ -18,6 +18,8 @@ use mesh::Mesh;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 const LEAF: usize = 16;
 const FAN: usize = 8;
@@ -29,6 +31,8 @@ const MAX_TILES: usize = 256;
 const MARGIN: f64 = 1.0;
 /// A leaf needing more foreign leaves than this is left to the BVH search.
 const MAX_LEAF_LOADS: usize = 48;
+/// Likewise for a group of leaves, whose leaves are then queried one by one.
+const MAX_GROUP_LOADS: usize = 96;
 
 /// Marks a half-edge on the convex hull in `Triangulation::adjacent`.
 pub const NONE: u32 = u32::MAX;
@@ -87,8 +91,8 @@ fn dist(a: P2, b: P2) -> f64 {
 struct Index {
     /// Extreme sites in 16 directions; they pin every tile near the hull.
     anchors: Vec<u32>,
-    /// Input index by global id, and positions by global id.
-    site: Vec<u32>,
+    /// By global id: input index in the low half, and position.
+    site: Vec<u64>,
     pos: Vec<P2>,
     levels: Vec<Vec<Node>>,
 }
@@ -98,30 +102,32 @@ impl Index {
         let n = points.len();
         const BUCKETS: usize = 1 << 12;
         const SHIFT: u32 = 32 + 20;
-        let chunk = n.div_ceil(64);
-        let (lo, hi) = points
-            .par_iter()
-            .fold(
-                || ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
-                |(lo, hi), p| {
-                    // `max` drops NaN, so fold it into an infinity instead.
-                    let p = p.map(|x| if x.is_nan() { f64::INFINITY } else { x });
+        // Each chunk has its own histogram, so it must be worth one.
+        let chunk = n.div_ceil(64).max(4 * BUCKETS);
+        type Bounds = (P2, P2, bool);
+        let empty: Bounds = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2], true);
+        let (lo, hi, valid) = points
+            .par_chunks(chunk)
+            .map(|c| {
+                c.iter().fold(empty, |(lo, hi, ok), p| {
                     (
                         [lo[0].min(p[0]), lo[1].min(p[1])],
                         [hi[0].max(p[0]), hi[1].max(p[1])],
+                        ok & (p[0].abs() < 1e30) & (p[1].abs() < 1e30),
                     )
-                },
-            )
+                })
+            })
             .reduce(
-                || ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
-                |(a, b), (c, d)| {
+                || empty,
+                |(a, b, x), (c, d, y)| {
                     (
                         [a[0].min(c[0]), a[1].min(c[1])],
                         [b[0].max(d[0]), b[1].max(d[1])],
+                        x & y,
                     )
                 },
             );
-        if [lo[0], lo[1], hi[0], hi[1]].iter().any(|x| x.abs() >= 1e30) {
+        if !valid {
             return Err("coordinates must be finite and below 1e30".into());
         }
         let scale = 65536.0 / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(f64::MIN_POSITIVE);
@@ -151,37 +157,44 @@ impl Index {
             }
         }
         bounds[BUCKETS] = n;
-        let mut sorted: Vec<u64> = Vec::with_capacity(n);
-        let out = Out(sorted.as_mut_ptr());
+        let mut site: Vec<u64> = Vec::with_capacity(n);
+        let mut pos: Vec<P2> = Vec::with_capacity(n);
+        let (sp, pp) = (Out(site.as_mut_ptr()), Out(pos.as_mut_ptr()));
         keys.par_chunks(chunk).zip(starts).for_each(|(c, mut h)| {
-            let out = &out;
+            let sp = &sp;
             for &k in c {
                 let b = (k >> SHIFT) as usize;
                 // SAFETY: histogram offsets partition 0..n.
-                unsafe { out.put(h[b], k) };
+                unsafe { sp.put(h[b], k) };
                 h[b] += 1;
             }
         });
         // SAFETY: every slot was written exactly once above.
-        unsafe { sorted.set_len(n) };
-        let mut rest = &mut sorted[..];
+        unsafe { site.set_len(n) };
         let mut buckets = Vec::new();
+        let mut rest = &mut site[..];
         for w in bounds.windows(2) {
             let (head, tail) = rest.split_at_mut(w[1] - w[0]);
-            if head.len() > 1 {
-                buckets.push(head);
+            if !head.is_empty() {
+                buckets.push((w[0], head));
             }
             rest = tail;
         }
-        buckets.into_par_iter().for_each(|b| {
+        // Fetch positions while each bucket's order is still in cache.
+        buckets.into_par_iter().for_each(|(first, b)| {
+            let pp = &pp;
             if b.len() > 50_000 {
                 b.par_sort_unstable()
             } else {
                 b.sort_unstable()
             }
+            for (j, &k) in b.iter().enumerate() {
+                // SAFETY: buckets are disjoint and cover 0..n.
+                unsafe { pp.put(first + j, points[k as u32 as usize]) };
+            }
         });
-        let site: Vec<u32> = sorted.par_iter().map(|&k| k as u32).collect();
-        let pos: Vec<P2> = site.par_iter().map(|&i| points[i as usize]).collect();
+        // SAFETY: as above.
+        unsafe { pos.set_len(n) };
 
         // Covers rounding of coordinates that are large next to their spread.
         let slack = 1e-15 * (lo[0].abs() + lo[1].abs() + hi[0].abs() + hi[1].abs());
@@ -270,12 +283,13 @@ impl Index {
     }
 
     /// Collect leaves outside `own` that come within `h` of node `a`; false,
-    /// collecting nothing, if there are more than `MAX_LEAF_LOADS`.
+    /// collecting nothing, if there are more than `limit`.
     fn near(
         &self,
         a: Node,
         h: f64,
         own: (usize, usize),
+        limit: usize,
         st: &mut Vec<(u32, u32)>,
         out: &mut Vec<u32>,
     ) -> bool {
@@ -297,7 +311,7 @@ impl Index {
                 self.children(l, i, st);
             } else {
                 out.push(i);
-                if out.len() - base > MAX_LEAF_LOADS {
+                if out.len() - base > limit {
                     out.truncate(base);
                     return false;
                 }
@@ -367,6 +381,7 @@ const FOREIGN: u32 = 1 << 31;
 
 /// Compact result of one tile. The mesh itself stays in per-worker scratch, so
 /// its much larger storage is recycled in cache instead of being retained.
+#[derive(Default)]
 struct Tile {
     triangles: Vec<[u32; 3]>,
     /// Half-edge code per owned half-edge, `NONE`, or `PENDING`.
@@ -375,6 +390,11 @@ struct Tile {
     remote: Vec<(u32, u32)>,
     /// Triangles owned by other tiles, by key and smallest global id.
     foreign: Vec<(FacetKey, u32)>,
+}
+
+/// What must outlive a tile's buffers.
+#[derive(Default)]
+struct Summary {
     /// Slots of owned triangles that other tiles also touch.
     shared: KeyMap,
     hull_edges: usize,
@@ -385,9 +405,10 @@ struct Tile {
 #[derive(Default)]
 struct Scratch {
     mesh: Mesh,
-    /// Half-edge code of edge 0 of each local triangle, and which local corner
-    /// has its smallest global id. Output triangles start there.
-    code: Vec<(u32, u8)>,
+    /// `4 * index + first` by local triangle, where `first` is the local corner
+    /// that output corner 0 maps to, or `NONE`; the index is a slot, or refers
+    /// to `foreign` if the high bit is set.
+    code: Vec<u32>,
 }
 
 fn gid(m: &Mesh, v: u32) -> u32 {
@@ -403,7 +424,8 @@ fn build_tile(
     starts: &[usize],
     b: usize,
     scratch: &mut Scratch,
-) -> Result<Tile, String> {
+    tile: &mut Tile,
+) -> Result<Summary, String> {
     let (base, end) = (starts[b], starts[b + 1]);
     let own = end - base;
     let Scratch { mesh, code } = scratch;
@@ -448,13 +470,13 @@ fn build_tile(
             return Err(coincident());
         }
     }
-    anchors.sort_unstable();
+    anchors.retain(|&i| i < own);
     // Every 64th site along the curve, then every 8th, then the rest. Plain
     // curve order works at a ragged front, whose slivers are soon replaced.
     for step in [64, 8, 1] {
         for i in (0..own).step_by(step) {
             let done = step < 64 && i % (8 * step) == 0;
-            if !done && anchors.binary_search(&i).is_err() && !h.insert(i, None) {
+            if !done && !anchors.contains(&i) && !h.insert(i, None) {
                 return Err(coincident());
             }
         }
@@ -466,16 +488,35 @@ fn build_tile(
         let (mut st, mut found) = (Vec::new(), Vec::new());
         // Foreign leaves, each with a bit per site inside some margin.
         let mut load: Vec<(u32, u16)> = Vec::new();
-        let margin: Vec<f64> = (leaves.0..leaves.1)
-            .map(|l| {
-                let a = ix.levels[0][l];
+        let mut margin = Vec::with_capacity(leaves.1 - leaves.0);
+        // Most groups of leaves are deep inside the tile, which one query on
+        // their parent settles.
+        for group in leaves.0 / FAN..leaves.1.div_ceil(FAN) {
+            let span = (group * FAN).max(leaves.0)..((group + 1) * FAN).min(leaves.1);
+            let nodes = &ix.levels[0][span];
+            let widest = nodes.iter().fold(0.0f64, |m, a| m.max(MARGIN * a.r));
+            let parent = ix.levels.get(1).map(|l| l[group]);
+            found.clear();
+            let settled = parent
+                .is_some_and(|p| ix.near(p, widest, leaves, MAX_GROUP_LOADS, &mut st, &mut found));
+            for &a in nodes {
                 let m = MARGIN * a.r;
-                found.clear();
-                if !ix.near(a, m, leaves, &mut st, &mut found) {
-                    return -1.0;
+                if !settled {
+                    found.clear();
+                    if !ix.near(a, m, leaves, MAX_LEAF_LOADS, &mut st, &mut found) {
+                        margin.push(-1.0);
+                        continue;
+                    }
                 }
+                margin.push(m * m);
                 let reach = (a.r + m) * (1.0 + 1e-12);
                 for &f in &found {
+                    let b = ix.levels[0][f as usize];
+                    let d = sub(a.c, b.c);
+                    let touch = (reach + b.r) * (1.0 + 1e-12);
+                    if dot(d, d) > touch * touch {
+                        continue;
+                    }
                     let s = f as usize * LEAF;
                     let sites = &ix.pos[s..(s + LEAF).min(ix.pos.len())];
                     let bits = sites.iter().enumerate().fold(0, |bits, (k, &q)| {
@@ -486,9 +527,8 @@ fn build_tile(
                         load.push((f, bits));
                     }
                 }
-                m * m
-            })
-            .collect();
+            }
+        }
         load.sort_unstable();
         load.dedup_by(|x, kept| {
             let same = x.0 == kept.0;
@@ -521,7 +561,7 @@ fn build_tile(
                 }
                 None => break,
             };
-            let tri = h.tri[t as usize];
+            let tri = &h.tri[t as usize];
             let m = tri
                 .v
                 .iter()
@@ -532,11 +572,11 @@ fn build_tile(
             }
             // Every site in the circle is within its diameter of any corner, so
             // a loaded margin that wide certifies the triangle.
-            if tri.circle().is_some_and(|(_, r)| m >= 4.01 * r * r) {
+            if tri.diameter_within(m) {
                 continue;
             }
             searched += 1;
-            if let Some(g) = ix.violator(h, &tri, leaves, &mut st) {
+            if let Some(g) = ix.violator(h, tri, leaves, &mut st) {
                 let i = push(h, g as usize);
                 if !h.insert(i, Some(t)) {
                     return Err(coincident());
@@ -548,65 +588,81 @@ fn build_tile(
 
     // The tile holding a triangle's smallest global id owns it.
     let mine = |v: u32| (v as usize) < own;
-    let mut tile = Tile {
-        triangles: Vec::with_capacity(2 * own + 1024),
-        adjacent: Vec::new(),
-        remote: Vec::new(),
-        foreign: Vec::new(),
-        shared: KeyMap::default(),
-        hull_edges: 0,
+    let mut summary = Summary {
         inserted: h.p.len(),
         searched,
+        ..Summary::default()
     };
+    let site = &ix.site[base..end];
+    tile.triangles.clear();
+    tile.remote.clear();
+    tile.foreign.clear();
+    tile.triangles.reserve(2 * own + 1024);
     code.clear();
-    code.resize(h.tri.len(), (PENDING, 0));
-    for (i, t) in h.tri.iter().enumerate() {
+    code.reserve(h.tri.len());
+    for t in &h.tri {
+        let slot = tile.triangles.len() as u32;
         let k = t.v.iter().filter(|&&v| mine(v)).count();
-        if k == 0 {
+        if k == 3 {
+            tile.triangles.push(t.v.map(|v| site[v as usize] as u32));
+            code.push(4 * slot);
             continue;
         }
+        if k == 0 {
+            code.push(NONE);
+            continue;
+        }
+        // Other tiles name these half-edges too, so start at the smallest id.
         let g = t.v.map(|v| gid(h, v));
         let first = (0..3).min_by_key(|&e| g[e]).unwrap();
         let owned = g[first] as usize >= base;
         if t.is_ghost() {
-            code[i] = (NONE, 0);
-            tile.hull_edges += owned as usize;
+            summary.hull_edges += owned as usize;
+            code.push(NONE);
             continue;
         }
         let g = [g[first], g[(first + 1) % 3], g[(first + 2) % 3]];
         let id = ((g[0] as u64) << 32 | g[1] as u64, g[2] as u64);
-        if !owned {
-            code[i] = (FOREIGN | (3 * tile.foreign.len()) as u32, first as u8);
+        if owned {
+            summary.shared.insert(id, slot);
+            tile.triangles.push(g.map(|g| ix.site[g as usize] as u32));
+            code.push(4 * slot + first as u32);
+        } else {
+            code.push(FOREIGN | (4 * tile.foreign.len() + first) as u32);
             tile.foreign.push((id, g[0]));
-            continue;
         }
-        let slot = tile.triangles.len() as u32;
-        if k < 3 {
-            tile.shared.insert(id, slot);
-        }
-        code[i] = (3 * slot, first as u8);
-        tile.triangles.push(g.map(|g| ix.site[g as usize]));
     }
-    // The tile holding an edge's smaller global id links its two half-edges:
-    // it has certified both triangles, which the owner of either might not.
-    let half_edge = |h: u32| {
-        let (c, first) = code[(h >> 2) as usize];
-        match c {
-            NONE => NONE,
-            c => c + ((h & 3) + 3 - first as u32) % 3,
+    let half_edge = |h: u32| match code[(h >> 2) as usize] {
+        NONE => NONE,
+        c => {
+            let turn = (h & 3) + 3 - (c & 3);
+            let edge = if turn >= 3 { turn - 3 } else { turn };
+            (c & FOREIGN) | (((c & !FOREIGN) >> 2) * 3 + edge)
         }
     };
+    tile.adjacent.clear();
     tile.adjacent.resize(3 * tile.triangles.len(), PENDING);
-    for (i, t) in h.tri.iter().enumerate() {
-        if code[i].0 >= PENDING {
+    for (t, &c) in h.tri.iter().zip(&*code) {
+        if c == NONE {
             continue;
         }
+        if t.v.iter().all(|&v| mine(v)) {
+            let at = 3 * (c >> 2) as usize;
+            for (out, &h) in tile.adjacent[at..at + 3].iter_mut().zip(&t.a) {
+                *out = half_edge(h);
+            }
+            continue;
+        }
+        // The tile holding an edge's smaller global id links its two sides: it
+        // has certified both triangles, which the owner of either might not.
         for e in 0..3 {
             let (x, y) = (t.v[e], t.v[(e + 1) % 3]);
             if !mine(x) && !mine(y) || (gid(h, x).min(gid(h, y)) as usize) < base {
                 continue;
             }
-            let (me, other) = (half_edge((4 * i + e) as u32), half_edge(t.a[e]));
+            let edge = (e as u32 + 3 - (c & 3)) % 3;
+            let me = (c & FOREIGN) | (((c & !FOREIGN) >> 2) * 3 + edge);
+            let other = half_edge(t.a[e]);
             if me & FOREIGN != 0 {
                 tile.remote.push((me, other));
             } else {
@@ -614,7 +670,102 @@ fn build_tile(
             }
         }
     }
-    Ok(tile)
+    Ok(summary)
+}
+
+/// Output shared by all tiles. A tile can be written once the sizes of all
+/// earlier ones are known; triangles it shares are owned by earlier tiles.
+struct Output<'a> {
+    starts: &'a [usize],
+    triangles: Out<[u32; 3]>,
+    adjacent: Out<u32>,
+    capacity: usize,
+    /// Per tile: first output triangle, and summary.
+    done: Vec<OnceLock<(usize, Summary)>>,
+    queue: Mutex<Queue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    /// Tiles built before some earlier one, by number.
+    waiting: HashMap<usize, (Tile, Summary)>,
+    /// Buffers free for reuse.
+    spare: Vec<Tile>,
+    next: usize,
+    total: usize,
+    linked: usize,
+}
+
+impl Output<'_> {
+    /// Hand over a built tile, and write every tile that is now placeable.
+    fn finish(&self, b: usize, tile: Tile, summary: Summary) -> Result<(), String> {
+        let mut ready = Vec::new();
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.waiting.insert(b, (tile, summary));
+            loop {
+                let b = q.next;
+                let Some((tile, summary)) = q.waiting.remove(&b) else {
+                    break;
+                };
+                let first = q.total;
+                q.total += tile.triangles.len();
+                q.next += 1;
+                if q.total > self.capacity {
+                    return Err("tiles produced too many triangles".into());
+                }
+                let _ = self.done[b].set((first, summary));
+                ready.push((first, tile));
+            }
+        }
+        for (first, tile) in ready {
+            let linked = self.write(first, &tile)?;
+            let mut q = self.queue.lock().unwrap();
+            q.linked += linked;
+            q.spare.push(tile);
+        }
+        Ok(())
+    }
+
+    /// Returns the number of half-edges linked.
+    fn write(&self, first: usize, t: &Tile) -> Result<usize, String> {
+        let foreign = t
+            .foreign
+            .iter()
+            .map(|&(id, min)| {
+                let o = self.starts.partition_point(|&s| s <= min as usize) - 1;
+                let owner = self.done[o].get();
+                let slot = owner.and_then(|(first, s)| Some(first + *s.shared.get(&id)? as usize));
+                slot.ok_or("tiles disagree on a triangle")
+            })
+            .collect::<Result<Vec<usize>, &str>>()?;
+        let global = |c: u32| match c {
+            NONE => NONE,
+            c if c & FOREIGN != 0 => {
+                let c = c & !FOREIGN;
+                3 * foreign[c as usize / 3] as u32 + c % 3
+            }
+            c => 3 * first as u32 + c,
+        };
+        // SAFETY (all writes): triangle ranges are disjoint and within capacity
+        // by the running total, and each half-edge is linked by exactly one
+        // tile: its owner, or the one that lists it as remote while the owner
+        // skips it.
+        for (j, &v) in t.triangles.iter().enumerate() {
+            unsafe { self.triangles.put(first + j, v) };
+        }
+        for &(at, to) in &t.remote {
+            unsafe { self.adjacent.put(global(at) as usize, global(to)) };
+        }
+        let mut linked = t.remote.len();
+        for (j, &c) in t.adjacent.iter().enumerate() {
+            if c != PENDING {
+                unsafe { self.adjacent.put(3 * first + j, global(c)) };
+                linked += 1;
+            }
+        }
+        Ok(linked)
+    }
 }
 
 /// Delaunay triangulation of distinct points that are not all collinear.
@@ -636,72 +787,47 @@ pub fn triangulate(points: &[P2]) -> Result<Triangulation, String> {
     let starts: Vec<usize> = (0..=count)
         .map(|b| (b * leaves / count * LEAF).min(n))
         .collect();
-    let tiles = (0..count)
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(2 * n);
+    let mut adjacent: Vec<[u32; 3]> = Vec::with_capacity(2 * n);
+    let out = Output {
+        starts: &starts,
+        triangles: Out(triangles.as_mut_ptr()),
+        adjacent: Out(adjacent.as_mut_ptr().cast::<u32>()),
+        capacity: 2 * n,
+        done: (0..count).map(|_| OnceLock::new()).collect(),
+        queue: Mutex::default(),
+    };
+    // Workers take tiles in order, so few finished ones wait for their place.
+    let next = AtomicUsize::new(0);
+    (0..rayon::current_num_threads())
         .into_par_iter()
-        .map_init(Scratch::default, |scratch, b| {
-            build_tile(&ix, &starts, b, scratch)
-        })
-        .collect::<Result<Vec<Tile>, String>>()?;
+        .with_max_len(1)
+        .try_for_each(|_| {
+            let mut scratch = Scratch::default();
+            loop {
+                let b = next.fetch_add(1, Relaxed);
+                if b >= count {
+                    return Ok::<(), String>(());
+                }
+                let mut tile = out.queue.lock().unwrap().spare.pop().unwrap_or_default();
+                let summary = build_tile(&ix, &starts, b, &mut scratch, &mut tile)?;
+                out.finish(b, tile, summary)?;
+            }
+        })?;
 
-    let mut first = vec![0usize];
-    for t in &tiles {
-        first.push(first.last().unwrap() + t.triangles.len());
-    }
-    let total = *first.last().unwrap();
-    let hull: usize = tiles.iter().map(|t| t.hull_edges).sum();
+    let Queue { total, linked, .. } = *out.queue.lock().unwrap();
+    let done = || out.done.iter().filter_map(OnceLock::get).map(|(_, s)| s);
+    let hull: usize = done().map(|s| s.hull_edges).sum();
     if total + hull != 2 * n - 2 {
         return Err(format!(
             "Euler mismatch: {total} triangles, {hull} hull edges"
         ));
     }
-    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(total);
-    let mut adjacent: Vec<[u32; 3]> = Vec::with_capacity(total);
-    let tp = Out(triangles.as_mut_ptr());
-    let ap = Out(adjacent.as_mut_ptr().cast::<u32>());
-    let linked = tiles
-        .par_iter()
-        .enumerate()
-        .map(|(b, t)| {
-            let (tp, ap) = (&tp, &ap);
-            // SAFETY (all writes): triangle ranges are disjoint by prefix sum,
-            // and each half-edge is linked by exactly one tile: its owner, or
-            // the one tile that lists it as remote while the owner skips it.
-            for (j, &v) in t.triangles.iter().enumerate() {
-                unsafe { tp.put(first[b] + j, v) };
-            }
-            let foreign = t
-                .foreign
-                .iter()
-                .map(|&(id, min)| {
-                    let o = starts.partition_point(|&s| s <= min as usize) - 1;
-                    let slot = tiles[o].shared.get(&id);
-                    Ok(first[o] + *slot.ok_or("tiles disagree on a triangle")? as usize)
-                })
-                .collect::<Result<Vec<usize>, &str>>()?;
-            let global = |c: u32| match c {
-                NONE => NONE as usize,
-                c if c & FOREIGN != 0 => {
-                    let c = (c & !FOREIGN) as usize;
-                    3 * foreign[c / 3] + c % 3
-                }
-                c => 3 * first[b] + c as usize,
-            };
-            let mut linked = t.remote.len();
-            for &(at, to) in &t.remote {
-                unsafe { ap.put(global(at), global(to) as u32) };
-            }
-            for (j, &c) in t.adjacent.iter().enumerate() {
-                if c != PENDING {
-                    unsafe { ap.put(3 * first[b] + j, global(c) as u32) };
-                    linked += 1;
-                }
-            }
-            Ok::<usize, String>(linked)
-        })
-        .try_reduce(|| 0, |a, b| Ok(a + b))?;
     if linked != 3 * total {
         return Err("tiles left half-edges unlinked".into());
     }
+    let inserted = done().map(|s| s.inserted).sum();
+    let searched = done().map(|s| s.searched).sum();
     // SAFETY: all tiles succeeded and every element was written.
     unsafe {
         triangles.set_len(total);
@@ -710,7 +836,7 @@ pub fn triangulate(points: &[P2]) -> Result<Triangulation, String> {
     Ok(Triangulation {
         triangles,
         adjacent,
-        inserted: tiles.iter().map(|t| t.inserted).sum(),
-        searched: tiles.iter().map(|t| t.searched).sum(),
+        inserted,
+        searched,
     })
 }
