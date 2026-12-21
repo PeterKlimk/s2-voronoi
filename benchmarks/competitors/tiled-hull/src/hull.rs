@@ -15,6 +15,15 @@ pub struct Hull {
 }
 
 impl Hull {
+    /// Forget all points but keep the allocations.
+    pub fn clear(&mut self) {
+        self.p.clear();
+        self.gid.clear();
+        self.tri.clear();
+        self.stack.clear();
+        self.last = 0;
+    }
+
     /// Start from four points; false if they are coplanar.
     pub fn seed(&mut self, s: [usize; 4]) -> bool {
         let p = &self.p;

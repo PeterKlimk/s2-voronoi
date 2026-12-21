@@ -201,33 +201,55 @@ Hilbert order plus a halo. Every facet of an own site is certified against all
 sites, and exact predicates with id-based tie-breaking make tiles agree on
 shared facets, so there is no reconciliation or repair stage.
 
-Medians of rotated, pinned, one-build-per-process rounds on the Ryzen 5900XT
-host, against `agent/chord-keys` (`8aece3d`), preprocessing disabled. The host
-was lightly loaded. Both return shared f32 vertices and ordered cells.
+Median construction time over 3--9 alternating rounds from `run_scaling.py`,
+one build per pinned process, on the lightly loaded Ryzen 5900XT host (16 cores,
+32 threads). The crate is built from this branch (library code of `8aece3d`),
+preprocessing disabled. Both return shared f32 vertices and ordered cells.
 
-| Input | Threads | Rounds | voronoi-mesh | tiled-hull | Speedup |
-|---|---:|---:|---:|---:|---:|
-| fib 1M | 1 | 5 | 553 ms | 494 ms | 1.12x |
-| fib 1M | 16 | 11 | 94 ms | 77 ms | 1.21x |
-| fib 4M | 1 | 5 | 2,266 ms | 1,799 ms | 1.26x |
-| fib 4M | 16 | 11 | 348 ms | 228 ms | 1.53x |
-| uniform 1M | 1 | 5 | 763 ms | 548 ms | 1.39x |
-| uniform 1M | 16 | 11 | 110 ms | 90 ms | 1.22x |
-| uniform 4M | 1 | 5 | 3,166 ms | 2,003 ms | 1.58x |
-| uniform 4M | 16 | 11 | 449 ms | 243 ms | 1.85x |
-| uniform 10M | 16 | 5 | 1,258 ms | 851 ms | 1.48x |
-| clustered 1M | 16 | 7 | 192 ms | 87 ms | 2.21x |
-| mega 1M | 16 | 7 | 1,151 ms | 82 ms | 14.0x |
+| Input | Threads | voronoi-mesh | tiled-hull | Speedup |
+|---|---:|---:|---:|---:|
+| fib 1M | 1 | 546 ms | 413 ms | 1.32x |
+| fib 1M | 16 | 88 ms | 54 ms | 1.61x |
+| uniform 1M | 1 | 755 ms | 462 ms | 1.63x |
+| uniform 1M | 16 | 106 ms | 57 ms | 1.86x |
+| clustered 1M | 16 | 190 ms | 62 ms | 3.07x |
+| mega 1M | 16 | 1,134 ms | 61 ms | 18.7x |
+| uniform 10M | 1 | 8,099 ms | 4,378 ms | 1.85x |
+| uniform 10M | 16 | 1,169 ms | 521 ms | 2.24x |
+| uniform 10M | 32 | 1,026 ms | 530 ms | 1.93x |
+
+Scaling at 4M (speedup over each program's own single-thread time):
+
+| Threads | fib crate | fib tiled | ratio | uniform crate | uniform tiled | ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2,235 ms | 1,631 ms | 1.37x | 3,164 ms | 1,833 ms | 1.73x |
+| 4 | 697 (3.2x) | 457 (3.6x) | 1.53x | 961 (3.3x) | 503 (3.6x) | 1.91x |
+| 8 | 448 (5.0x) | 266 (6.1x) | 1.69x | 611 (5.2x) | 294 (6.2x) | 2.08x |
+| 16 | 342 (6.5x) | 185 (8.8x) | 1.85x | 425 (7.5x) | 200 (9.2x) | 2.13x |
+| 32 (SMT) | 313 (7.1x) | 187 (8.7x) | 1.67x | 393 (8.0x) | 202 (9.1x) | 1.94x |
+
+The lead grows with physical cores and narrows on SMT siblings, which add
+nothing for tiled-hull. Nothing above 16 physical cores has been measured.
+Keeping each tile's hull in recycled per-worker storage matters here: retaining
+all hulls until output inflated 16-thread user cycles by about 45%, against 12%
+for the crate, and compact tiles cut that to 21--30%. To run the duel on a
+larger host, after building both binaries:
+
+```bash
+python3 benchmarks/competitors/run_scaling.py --sizes 4m 10m
+# Multi-socket hosts: repeat with pages spread over all NUMA nodes.
+python3 benchmarks/competitors/run_scaling.py --sizes 4m 10m --interleave
+```
 
 `--verify` audits only the finished cells: Euler count, loop connectivity,
 vertex position, and an exact in-circle test across every edge. All inputs
 above pass, as do exactly cocircular grids. `--compare-crate` runs the same
 audit on this crate.
 
-Limits: tiled-hull uses about 1.3--1.5x the memory at 1M sites and above
-(except on mega), rejects duplicate sites and sites that do not surround the
+Limits: tiled-hull rejects duplicate sites and sites that do not surround the
 origin, keeps coincident vertices of cocircular sites separate, and cannot
-build a few cells without triangulating their tile.
+build a few cells without triangulating their tile. Peak RSS at 16 threads was
+14--25% below the crate's on uniform 1M, 4M and 10M.
 
 ## August 2026 native Linux result
 

@@ -21,7 +21,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 const LEAF: usize = 16;
 const FAN: usize = 8;
 const TILE_SITES: usize = 10_000;
-const MAX_TILES: usize = 128;
+const MAX_TILES: usize = 256;
 /// Loaded margin around a leaf, in leaf radii.
 const MARGIN: f64 = 1.0;
 /// A leaf needing more foreign leaves than this is left to the BVH search.
@@ -52,7 +52,8 @@ impl Hasher for KeyHasher {
         self.0 ^= self.0 >> 32;
     }
 }
-type KeyMap = HashMap<(u64, u64), u32, BuildHasherDefault<KeyHasher>>;
+type FacetKey = (u64, u64);
+type KeyMap = HashMap<FacetKey, u32, BuildHasherDefault<KeyHasher>>;
 
 /// Shared output pointer; tiles write disjoint index ranges.
 struct Out<T>(*mut T);
@@ -329,28 +330,47 @@ impl Index {
     }
 }
 
+/// High bit of a loop entry: an index into `foreign` rather than a slot.
+const FOREIGN: u32 = 1 << 31;
+
+/// Compact result of one tile. The hull itself stays in per-worker scratch, so
+/// its much larger storage is recycled in cache instead of being retained.
 struct Tile {
-    hull: Hull,
-    /// Own sites are local `0..own`, global `base..base + own`.
-    own: u32,
-    /// Output slot per local triangle this tile owns.
-    slot: Vec<u32>,
-    emit: Vec<u32>,
+    vertices: Vec<[f32; 3]>,
+    loops: Vec<u32>,
+    lens: Vec<u32>,
+    /// Facets owned by other tiles, by key and smallest global id.
+    foreign: Vec<(FacetKey, u32)>,
+    /// Slots of owned facets that other tiles also touch.
     shared: KeyMap,
-    incidences: usize,
+    inserted: usize,
     searched: usize,
 }
 
-fn key(h: &Hull, t: &Tri) -> ((u64, u64), u32) {
+#[derive(Default)]
+struct Scratch {
+    hull: Hull,
+    slot: Vec<u32>,
+    start: Vec<u32>,
+}
+
+fn key(h: &Hull, t: &Tri) -> (FacetKey, u32) {
     let mut g = t.v.map(|v| h.gid[v as usize]);
     g.sort_unstable();
     (((g[0] as u64) << 32 | g[1] as u64, g[2] as u64), g[0])
 }
 
-fn build_tile(ix: &Index, starts: &[usize], b: usize) -> Result<Tile, String> {
+fn build_tile(
+    ix: &Index,
+    starts: &[usize],
+    b: usize,
+    scratch: &mut Scratch,
+) -> Result<Tile, String> {
     let (base, end) = (starts[b], starts[b + 1]);
     let own = end - base;
-    let mut h = Hull::default();
+    let Scratch { hull, slot, start } = scratch;
+    let h = hull;
+    h.clear();
     h.p.reserve(own + own / 3 + 2048);
     h.gid.reserve(own + own / 3 + 2048);
     h.tri.reserve(2 * own + own / 2 + 4096);
@@ -371,7 +391,7 @@ fn build_tile(ix: &Index, starts: &[usize], b: usize) -> Result<Tile, String> {
         .iter()
         .map(|&g| match g as usize {
             g if (base..end).contains(&g) => g - base,
-            g => push(&mut h, g),
+            g => push(h, g),
         })
         .collect();
     let corner = [
@@ -424,7 +444,7 @@ fn build_tile(ix: &Index, starts: &[usize], b: usize) -> Result<Tile, String> {
             let s = l as usize * LEAF;
             for g in s..(s + LEAF).min(ix.pos.len()) {
                 if ix.anchors.binary_search(&(g as u32)).is_err() {
-                    let i = push(&mut h, g);
+                    let i = push(h, g);
                     if !h.insert(i, None) {
                         return Err(coincident());
                     }
@@ -459,8 +479,8 @@ fn build_tile(ix: &Index, starts: &[usize], b: usize) -> Result<Tile, String> {
                 continue;
             }
             searched += 1;
-            if let Some(g) = ix.violator(&h, &tri, leaves, &mut st) {
-                let i = push(&mut h, g as usize);
+            if let Some(g) = ix.violator(h, &tri, leaves, &mut st) {
+                let i = push(h, g as usize);
                 h.insert(i, Some(t));
                 todo.extend_from_slice(&h.fresh);
             }
@@ -470,35 +490,58 @@ fn build_tile(ix: &Index, starts: &[usize], b: usize) -> Result<Tile, String> {
     // The tile holding a facet's smallest global id owns it.
     let mine = |v: u32| (v as usize) < own;
     let mut tile = Tile {
-        slot: vec![u32::MAX; h.tri.len()],
-        emit: Vec::with_capacity(2 * own + 1024),
+        vertices: Vec::with_capacity(2 * own + 1024),
+        loops: Vec::with_capacity(6 * own + 1024),
+        lens: Vec::with_capacity(own),
+        foreign: Vec::new(),
         shared: KeyMap::default(),
-        incidences: 0,
+        inserted: h.p.len(),
         searched,
-        own: own as u32,
-        hull: Hull::default(),
     };
+    slot.clear();
+    slot.resize(h.tri.len(), u32::MAX);
+    start.clear();
+    start.resize(own, u32::MAX);
     for (i, t) in h.tri.iter().enumerate() {
-        let k = t.v.iter().filter(|&&v| mine(v)).count();
+        let mut k = 0;
+        for e in 0..3 {
+            if mine(t.v[e]) {
+                start[t.v[e] as usize] = (4 * i + e) as u32;
+                k += 1;
+            }
+        }
         if k == 0 {
             continue;
         }
         if t.d <= 0.0 {
             return Err("sites do not surround the origin".into());
         }
-        tile.incidences += k;
-        let slot = tile.emit.len() as u32;
+        let next = tile.vertices.len() as u32;
         if k < 3 {
-            let (id, min) = key(&h, t);
+            let (id, min) = key(h, t);
             if (min as usize) < base {
+                slot[i] = FOREIGN | tile.foreign.len() as u32;
+                tile.foreign.push((id, min));
                 continue;
             }
-            tile.shared.insert(id, slot);
+            tile.shared.insert(id, next);
         }
-        tile.slot[i] = slot;
-        tile.emit.push(i as u32);
+        slot[i] = next;
+        let s = 1.0 / dot(t.n, t.n).sqrt();
+        tile.vertices.push(t.n.map(|x| (x * s) as f32));
     }
-    tile.hull = h;
+    for &h0 in start.iter() {
+        let first = tile.loops.len();
+        let mut e = h0;
+        loop {
+            tile.loops.push(slot[(e >> 2) as usize]);
+            e = h.tri[(e >> 2) as usize].a[((e & 3) as usize + 2) % 3];
+            if e == h0 {
+                break;
+            }
+        }
+        tile.lens.push((tile.loops.len() - first) as u32);
+    }
     Ok(tile)
 }
 
@@ -520,13 +563,15 @@ pub fn compute(points: &[[f32; 3]]) -> Result<Diagram, String> {
         .collect();
     let tiles = (0..count)
         .into_par_iter()
-        .map(|b| build_tile(&ix, &starts, b))
+        .map_init(Scratch::default, |scratch, b| {
+            build_tile(&ix, &starts, b, scratch)
+        })
         .collect::<Result<Vec<Tile>, String>>()?;
 
     let (mut vbase, mut ibase) = (vec![0usize], vec![0usize]);
     for t in &tiles {
-        vbase.push(vbase.last().unwrap() + t.emit.len());
-        ibase.push(ibase.last().unwrap() + t.incidences);
+        vbase.push(vbase.last().unwrap() + t.vertices.len());
+        ibase.push(ibase.last().unwrap() + t.loops.len());
     }
     let (nv, ni) = (*vbase.last().unwrap(), *ibase.last().unwrap());
     if nv != 2 * n - 4 || ni != 3 * nv {
@@ -542,54 +587,34 @@ pub fn compute(points: &[[f32; 3]]) -> Result<Diagram, String> {
     );
     tiles.par_iter().enumerate().try_for_each(|(b, t)| {
         let (vp, ip, cp) = (&vp, &ip, &cp);
-        let h = &t.hull;
-        for (j, &i) in t.emit.iter().enumerate() {
-            let k = h.tri[i as usize].n;
-            let s = 1.0 / dot(k, k).sqrt();
-            // SAFETY: prefix sums give each tile its own vertex, index and cell slots.
-            unsafe { vp.put(vbase[b] + j, k.map(|x| (x * s) as f32)) };
+        // SAFETY (all writes): prefix sums give each tile its own vertex and
+        // index ranges, and `site` is a permutation of the cells.
+        for (j, &v) in t.vertices.iter().enumerate() {
+            unsafe { vp.put(vbase[b] + j, v) };
         }
-        let mut start = vec![u32::MAX; h.p.len()];
-        for (i, tri) in h.tri.iter().enumerate() {
-            for e in 0..3 {
-                start[tri.v[e] as usize] = (4 * i + e) as u32;
-            }
+        let foreign = t
+            .foreign
+            .iter()
+            .map(|&(id, min)| {
+                let o = starts.partition_point(|&s| s <= min as usize) - 1;
+                let slot = tiles[o].shared.get(&id);
+                Ok(vbase[o] as u32 + *slot.ok_or("tiles disagree on a facet")?)
+            })
+            .collect::<Result<Vec<u32>, &str>>()?;
+        for (j, &x) in t.loops.iter().enumerate() {
+            let id = if x & FOREIGN != 0 {
+                foreign[(x & !FOREIGN) as usize]
+            } else {
+                vbase[b] as u32 + x
+            };
+            unsafe { ip.put(ibase[b] + j, id) };
         }
-        let mut at = ibase[b];
-        for v in 0..t.own as usize {
-            let (first, h0) = (at, start[v]);
-            let mut e = h0;
-            loop {
-                let i = (e >> 2) as usize;
-                let tri = &h.tri[i];
-                let id = if t.slot[i] != u32::MAX {
-                    vbase[b] + t.slot[i] as usize
-                } else {
-                    let (id, min) = key(h, tri);
-                    let o = starts.partition_point(|&s| s <= min as usize) - 1;
-                    vbase[o]
-                        + *tiles[o]
-                            .shared
-                            .get(&id)
-                            .ok_or("tiles disagree on a facet")? as usize
-                };
-                if at == ibase[b + 1] {
-                    return Err("incidence overflow");
-                }
-                unsafe { ip.put(at, id as u32) };
-                at += 1;
-                e = tri.a[((e & 3) as usize + 2) % 3];
-                if e == h0 {
-                    break;
-                }
-            }
-            let site = ix.site[h.gid[v] as usize] as usize;
-            unsafe { cp.put(site, (first as u32, (at - first) as u32)) };
+        let mut at = ibase[b] as u32;
+        for (v, &len) in t.lens.iter().enumerate() {
+            unsafe { cp.put(ix.site[starts[b] + v] as usize, (at, len)) };
+            at += len;
         }
-        if at != ibase[b + 1] {
-            return Err("incidence underflow");
-        }
-        Ok(())
+        Ok::<(), String>(())
     })?;
     // SAFETY: all tiles succeeded and filled exactly their ranges.
     unsafe {
@@ -597,7 +622,7 @@ pub fn compute(points: &[[f32; 3]]) -> Result<Diagram, String> {
         indices.set_len(ni);
         cells.set_len(n);
     }
-    let inserted = tiles.iter().map(|t| t.hull.p.len()).sum();
+    let inserted = tiles.iter().map(|t| t.inserted).sum();
     let searched = tiles.iter().map(|t| t.searched).sum();
     Ok(Diagram {
         vertices,

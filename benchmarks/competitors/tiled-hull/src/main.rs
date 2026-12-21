@@ -64,7 +64,7 @@ fn main() -> Result<(), String> {
         let verts: Vec<[f32; 3]> = d.vertices().iter().map(|v| [v.x(), v.y(), v.z()]).collect();
         let cells: Vec<Vec<u32>> = d
             .iter_cells()
-            .map(|c| c.vertex_indices.iter().map(|&i| i).collect())
+            .map(|c| c.vertex_indices.to_vec())
             .collect();
         println!(
             "AUDIT s2-voronoi {:?}",
