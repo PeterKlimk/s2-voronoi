@@ -89,8 +89,8 @@ mod tests {
 
         assert!(builder.is_bounded());
 
-        let far_dot = 0.5f32;
-        let can_term = builder.can_terminate(far_dot);
+        let far_dist_sq = 1.0f32;
+        let can_term = builder.can_terminate(far_dist_sq);
         assert!(can_term);
     }
 

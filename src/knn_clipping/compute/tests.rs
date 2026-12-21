@@ -177,7 +177,7 @@ fn exact_zero_elision_rebuilds_a_strict_compact_mesh() {
     )
     .expect("cell-killing fixture should reach output resolution");
     assert_eq!(state.cell_killing_generators, [1, 10]);
-    assert_eq!(state.output_resolution.cell_killing_components_preserved, 3);
+    assert_eq!(state.output_resolution.cell_killing_components_preserved, 2);
 
     let elision = super::output_resolution::elide_exact_zero_cells_for_mesh(
         state.effective_points_ref(),
@@ -186,8 +186,8 @@ fn exact_zero_elision_rebuilds_a_strict_compact_mesh() {
         &state.geometry.cell_indices,
     )
     .expect("global exact-zero elision quotient should be a valid cell mesh");
-    assert_eq!(elision.zero_edges_before, 3);
-    assert_eq!(elision.zero_components_before, 3);
+    assert_eq!(elision.zero_edges_before, 2);
+    assert_eq!(elision.zero_components_before, 2);
     assert_eq!(elision.effective_cells_elided, 2);
     assert_eq!(elision.degree_two_vertices_suppressed, 2);
     assert!(

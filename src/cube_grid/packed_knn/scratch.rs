@@ -29,10 +29,10 @@ pub(crate) struct PackedKnnCellScratch {
     center_tail_counts: Vec<usize>,
     security_thresholds: Vec<f32>,
     thresholds: Vec<f32>,
-    /// Per-query completeness floor of the packed center coverage: the dot
+    /// Per-query completeness floor of the packed center coverage: the squared chord
     /// below which the packed stages have NOT certified completeness. Equals
-    /// `security_thresholds[qi]` on the normal full-cell scan; raised to the
-    /// dense band bound (`1 - r²/2 > security`) for band-pruned dense queries,
+    /// `security_thresholds[qi]` on the normal full-cell scan; lowered to the
+    /// dense band bound (`r² < security`) for band-pruned dense queries,
     /// where the shell takeover covers everything below it.
     center_bound: Vec<f32>,
     /// Whether query `qi` took the dense band path (center covered only to

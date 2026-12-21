@@ -1,4 +1,4 @@
-use super::helpers::{key_to_dot, sort_keys_u64};
+use super::helpers::{key_to_dist_sq, sort_keys_u64};
 use super::*;
 use crate::fp;
 
@@ -70,27 +70,27 @@ impl PackedKnnCellScratch {
                 &y_chunks[chunk],
                 &z_chunks[chunk],
             );
-            let dots = candidates.dots(qx_s, qy_s, qz_s);
-            let mut tail_bits = dots.mask_gt(security_threshold) & !dots.mask_gt(threshold);
+            let dists = candidates.dist_sqs(qx_s, qy_s, qz_s);
+            let mut tail_bits = dists.mask_lt(security_threshold) & !dists.mask_lt(threshold);
             if tail_bits == 0 {
                 continue;
             }
-            let dots_arr = dots.to_array();
+            let dists_arr = dists.to_array();
             while tail_bits != 0 {
                 let lane = tail_bits.trailing_zeros() as usize;
                 let slot_pos = suffix_start + chunk * 8 + lane;
-                tail_keys.push(super::helpers::make_desc_key(
-                    dots_arr[lane],
+                tail_keys.push(super::helpers::make_dist_key(
+                    dists_arr[lane],
                     slot_pos as u32,
                 ));
                 tail_bits &= tail_bits - 1;
             }
         }
         for i in (full_chunks * 8)..xs.len() {
-            let dot = fp::dot3_f32(xs[i], ys[i], zs[i], qx_s, qy_s, qz_s);
-            if dot > security_threshold && dot <= threshold {
-                tail_keys.push(super::helpers::make_desc_key(
-                    dot,
+            let dist_sq = fp::dist_sq3_f32(xs[i], ys[i], zs[i], qx_s, qy_s, qz_s);
+            if dist_sq < security_threshold && dist_sq >= threshold {
+                tail_keys.push(super::helpers::make_dist_key(
+                    dist_sq,
                     (suffix_start + i) as u32,
                 ));
             }
@@ -118,23 +118,23 @@ impl PackedKnnCellScratch {
                     &y_chunks[chunk],
                     &z_chunks[chunk],
                 );
-                let dots = candidates.dots(qx_s, qy_s, qz_s);
+                let dists = candidates.dist_sqs(qx_s, qy_s, qz_s);
 
-                let safe_bits = dots.mask_gt(security_threshold);
-                let hi_bits = dots.mask_gt(threshold);
+                let safe_bits = dists.mask_lt(security_threshold);
+                let hi_bits = dists.mask_lt(threshold);
 
                 let mut tail_bits = safe_bits & !hi_bits;
                 if tail_bits == 0 {
                     continue;
                 }
 
-                let dots_arr = dots.to_array();
+                let dists_arr = dists.to_array();
                 while tail_bits != 0 {
                     let lane = tail_bits.trailing_zeros() as usize;
                     let slot = (soa_start + i + lane) as u32;
                     debug_assert_ne!(slot, query_slot);
-                    let dot = dots_arr[lane];
-                    tail_keys.push(super::helpers::make_desc_key(dot, slot));
+                    let dist_sq = dists_arr[lane];
+                    tail_keys.push(super::helpers::make_dist_key(dist_sq, slot));
                     tail_bits &= tail_bits - 1;
                 }
             }
@@ -145,9 +145,9 @@ impl PackedKnnCellScratch {
                     for i in 0..range_len {
                         let slot = (soa_start + i) as u32;
                         debug_assert_ne!(slot, query_slot);
-                        let dot = fp::dot3_f32(xs[i], ys[i], zs[i], qx_s, qy_s, qz_s);
-                        if dot > security_threshold && dot <= threshold {
-                            tail_keys.push(super::helpers::make_desc_key(dot, slot));
+                        let dist_sq = fp::dist_sq3_f32(xs[i], ys[i], zs[i], qx_s, qy_s, qz_s);
+                        if dist_sq < security_threshold && dist_sq >= threshold {
+                            tail_keys.push(super::helpers::make_dist_key(dist_sq, slot));
                         }
                     }
                     continue;
@@ -162,17 +162,17 @@ impl PackedKnnCellScratch {
                     ys[i..].try_into().unwrap(),
                     zs[i..].try_into().unwrap(),
                 );
-                let dots = candidates.dots(qx_s, qy_s, qz_s);
+                let dists = candidates.dist_sqs(qx_s, qy_s, qz_s);
                 let valid_bits = (0xffu32 << (8 - rem)) & 0xff;
                 let mut tail_bits =
-                    dots.mask_gt(security_threshold) & !dots.mask_gt(threshold) & valid_bits;
+                    dists.mask_lt(security_threshold) & !dists.mask_lt(threshold) & valid_bits;
                 if tail_bits != 0 {
-                    let dots_arr = dots.to_array();
+                    let dists_arr = dists.to_array();
                     while tail_bits != 0 {
                         let lane = tail_bits.trailing_zeros() as usize;
                         let slot = (soa_start + i + lane) as u32;
                         debug_assert_ne!(slot, query_slot);
-                        tail_keys.push(super::helpers::make_desc_key(dots_arr[lane], slot));
+                        tail_keys.push(super::helpers::make_dist_key(dists_arr[lane], slot));
                         tail_bits &= tail_bits - 1;
                     }
                 }
@@ -229,7 +229,7 @@ impl PackedKnnCellScratch {
             unsafe { *self.center_bound.get_unchecked(qi) }
         } else {
             security_threshold
-        } + crate::tolerances::GRID_DOT_BOUND_PAD;
+        };
 
         let n_target = k;
 
@@ -245,13 +245,12 @@ impl PackedKnnCellScratch {
                 )?;
                 let tail_possible = unsafe { *self.tail_possible.get_unchecked(qi) };
                 let post_chunk_bound = if tail_possible {
-                    (unsafe { *self.thresholds.get_unchecked(qi) })
-                        + crate::tolerances::GRID_DOT_BOUND_PAD
+                    unsafe { *self.thresholds.get_unchecked(qi) }
                 } else {
                     coverage_bound
                 };
                 let unseen_bound = if run.has_more {
-                    run.last_dot.max(post_chunk_bound)
+                    run.last_dist_sq.min(post_chunk_bound)
                 } else if tail_possible {
                     post_chunk_bound
                 } else {
@@ -259,7 +258,7 @@ impl PackedKnnCellScratch {
                 };
                 Some(PackedChunk {
                     n: run.n,
-                    first_dot: run.first_dot,
+                    first_dist_sq: run.first_dist_sq,
                     unseen_bound,
                     keys_start: run.keys_start,
                 })
@@ -277,13 +276,13 @@ impl PackedKnnCellScratch {
                     n_target,
                 )?;
                 let unseen_bound = if run.has_more {
-                    run.last_dot.max(coverage_bound)
+                    run.last_dist_sq.min(coverage_bound)
                 } else {
                     coverage_bound
                 };
                 Some(PackedChunk {
                     n: run.n,
-                    first_dot: run.first_dot,
+                    first_dist_sq: run.first_dist_sq,
                     unseen_bound,
                     keys_start: run.keys_start,
                 })
@@ -293,12 +292,12 @@ impl PackedKnnCellScratch {
 }
 
 /// One emitted run of `emit_run`; the caller maps `has_more` to its stage's
-/// unseen-dot bound (Chunk0 falls through to tail/coverage bounds, Tail to
+/// unseen-dist_sq bound (Chunk0 falls through to tail/coverage bounds, Tail to
 /// the coverage bound).
 struct EmittedRun {
     n: usize,
-    first_dot: f32,
-    last_dot: f32,
+    first_dist_sq: f32,
+    last_dist_sq: f32,
     has_more: bool,
     keys_start: usize,
 }
@@ -360,13 +359,13 @@ fn emit_run<const WHOLE_SORT_SMALL: bool>(
         n
     };
     let keys_start = start;
-    let first_dot = key_to_dot(remaining[0]);
-    let last_dot = key_to_dot(remaining[n - 1]);
+    let first_dist_sq = key_to_dist_sq(remaining[0]);
+    let last_dist_sq = key_to_dist_sq(remaining[n - 1]);
     *pos = start + n;
     Some(EmittedRun {
         n,
-        first_dot,
-        last_dot,
+        first_dist_sq,
+        last_dist_sq,
         has_more: *pos < total,
         keys_start,
     })

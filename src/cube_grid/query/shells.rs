@@ -53,40 +53,19 @@ impl ShellEligibility for UnrestrictedEligibility {
 
 /// Sort key for one pending shell candidate.
 ///
-/// The high word is the bitwise inverse of the standard ascending-total-order
-/// f32 key, so ascending `u64` order gives descending dot order. The low word
-/// is the slot, preserving the previous ascending-slot tie break exactly.
+/// The high word is the raw bits of the non-negative squared chord, so
+/// ascending `u64` order is nearest-first. The low word is the slot, giving an
+/// ascending-slot tie break.
 type PendingKey = super::NeighborKey;
 
 #[inline]
-fn f32_to_ordered_u32(value: f32) -> u32 {
-    let bits = value.to_bits();
-    if bits & 0x8000_0000 != 0 {
-        !bits
-    } else {
-        bits ^ 0x8000_0000
-    }
+fn make_pending_key(dist_sq: f32, slot: u32) -> PendingKey {
+    ((dist_sq.to_bits() as u64) << 32) | slot as u64
 }
 
 #[inline]
-fn ordered_u32_to_f32(value: u32) -> f32 {
-    let bits = if value & 0x8000_0000 != 0 {
-        value ^ 0x8000_0000
-    } else {
-        !value
-    };
-    f32::from_bits(bits)
-}
-
-#[inline]
-fn make_pending_key(dot: f32, slot: u32) -> PendingKey {
-    let descending_dot = !f32_to_ordered_u32(dot);
-    ((descending_dot as u64) << 32) | slot as u64
-}
-
-#[inline]
-fn pending_key_dot(key: PendingKey) -> f32 {
-    ordered_u32_to_f32(!((key >> 32) as u32))
+fn pending_key_dist_sq(key: PendingKey) -> f32 {
+    super::neighbor_key_dist_sq(key)
 }
 
 #[inline]
@@ -116,7 +95,7 @@ fn prepare_pending_prefix(pending: &mut [PendingKey]) -> usize {
 
 pub(crate) struct ShellBatch {
     pub(crate) n: usize,
-    pub(crate) first_dot: f32,
+    pub(crate) first_dist_sq: f32,
     pub(crate) unseen_bound: f32,
 }
 
@@ -152,7 +131,7 @@ impl<'a, E: ShellEligibility> ShellFrontier<'a, E> {
             start_cell: u32::MAX,
             eligibility,
             initialized: false,
-            pending_bound: -1.0,
+            pending_bound: crate::tolerances::MAX_DIST_SQ,
             pending_pos: 0,
             pending_prefix_len: 0,
             layer_idx: 0,
@@ -178,7 +157,7 @@ impl<'a, E: ShellEligibility> ShellFrontier<'a, E> {
 
     /// Extend the query-independent BFS schedule through `layer_idx`.
     /// Existing layers remain valid for later queries from the same start
-    /// cell, which still evaluate their own bounds and resident dots.
+    /// cell, which still evaluate their own bounds and resident distances.
     /// See `docs/performance.md#source-pinned-performance-decisions`.
     fn ensure_schedule_layer(&mut self, layer_idx: usize) {
         while self.scratch.shell_layer_offsets.len() <= layer_idx + 1 {
@@ -223,8 +202,8 @@ impl<'a, E: ShellEligibility> ShellFrontier<'a, E> {
             {
                 continue;
             }
-            let dot = fp::dot3_f32(xs[i], ys[i], zs[i], qx, qy, qz);
-            self.scratch.pending.push(make_pending_key(dot, slot));
+            let dist_sq = fp::dist_sq3_f32(xs[i], ys[i], zs[i], qx, qy, qz);
+            self.scratch.pending.push(make_pending_key(dist_sq, slot));
         }
     }
 
@@ -261,12 +240,7 @@ impl<'a, E: ShellEligibility> ShellFrontier<'a, E> {
                 let bound = self.grid.cell_min_dist_sq(query_unit, cell as usize);
                 next_min_dist_sq = next_min_dist_sq.min(bound);
             }
-            self.pending_bound = if current_end == next_end {
-                -1.0
-            } else {
-                (1.0 - 0.5 * next_min_dist_sq).clamp(-1.0, 1.0)
-                    + crate::tolerances::GRID_DOT_BOUND_PAD
-            };
+            self.pending_bound = next_min_dist_sq.min(crate::tolerances::MAX_DIST_SQ);
             self.layer_idx += 1;
 
             if !self.scratch.pending.is_empty() {
@@ -301,15 +275,14 @@ impl<'a, E: ShellEligibility> ShellFrontier<'a, E> {
         out.clear();
         out.extend_from_slice(prefix);
         let same_layer_bound = if end < self.scratch.pending.len() {
-            pending_key_dot(prefix[self.pending_prefix_len - 1])
-                + crate::tolerances::GRID_DOT_BOUND_PAD
+            pending_key_dist_sq(prefix[self.pending_prefix_len - 1])
         } else {
-            -1.0
+            crate::tolerances::MAX_DIST_SQ
         };
         Some(ShellBatch {
             n: self.pending_prefix_len,
-            first_dot: pending_key_dot(prefix[0]),
-            unseen_bound: self.pending_bound.max(same_layer_bound),
+            first_dist_sq: pending_key_dist_sq(prefix[0]),
+            unseen_bound: self.pending_bound.min(same_layer_bound),
         })
     }
 
@@ -366,13 +339,13 @@ impl CubeMapGrid {
             // Packed-key reduction retains the sorted stream's slot tie break
             // without partitioning, sorting, or copying its unused suffix.
             let key = *frontier.scratch.pending.iter().min().unwrap();
-            let candidate = (pending_key_dot(key), pending_key_slot(key));
-            if best.is_none_or(|(dot, _)| candidate.0 > dot) {
+            let candidate = (pending_key_dist_sq(key), pending_key_slot(key));
+            if best.is_none_or(|(dist, _)| candidate.0 < dist) {
                 best = Some(candidate);
             }
             // Every resident in this layer has been considered. Only the
             // next-layer certificate can still hide a better candidate.
-            if best.is_some_and(|(dot, _)| dot >= frontier.pending_bound) {
+            if best.is_some_and(|(dist, _)| dist <= frontier.pending_bound) {
                 break;
             }
             frontier.has_pending = false;
@@ -397,7 +370,7 @@ mod tests {
         while let Some(layer) = frontier.frontier(&mut batch) {
             result.push((
                 batch.iter().map(|&key| pending_key_slot(key)).collect(),
-                layer.first_dot.to_bits(),
+                layer.first_dist_sq.to_bits(),
                 layer.unseen_bound.to_bits(),
             ));
             frontier.advance();
@@ -420,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_order_breaks_equal_dots_by_slot() {
+    fn pending_order_breaks_equal_distances_by_slot() {
         let mut pending = vec![
             make_pending_key(0.5, 7),
             make_pending_key(0.75, 9),
@@ -429,46 +402,41 @@ mod tests {
         ];
         sort_pending(&mut pending);
         let slots: Vec<u32> = pending.into_iter().map(pending_key_slot).collect();
-        assert_eq!(slots, vec![3, 9, 2, 7]);
+        assert_eq!(slots, vec![2, 7, 3, 9]);
     }
 
     #[test]
-    fn pending_key_matches_previous_finite_total_order() {
+    fn pending_key_matches_ascending_distance_order() {
         let candidates = vec![
-            (f32::MIN, 5),
-            (-1.0, 8),
-            (-f32::MIN_POSITIVE, 11),
-            (f32::from_bits(0x8000_0001), 10),
-            (-0.0, 6),
             (0.0, 7),
             (f32::from_bits(1), 12),
             (f32::MIN_POSITIVE, 4),
             (0.5, 9),
             (0.5, 2),
             (1.0, 3),
+            (4.0, 8),
             (f32::MAX, 1),
         ];
         let mut expected = candidates.clone();
-        expected.sort_unstable_by(|&(dot_a, slot_a), &(dot_b, slot_b)| {
-            dot_b.total_cmp(&dot_a).then_with(|| slot_a.cmp(&slot_b))
+        expected.sort_unstable_by(|&(dist_a, slot_a), &(dist_b, slot_b)| {
+            dist_a.total_cmp(&dist_b).then_with(|| slot_a.cmp(&slot_b))
         });
 
         let mut keys: Vec<PendingKey> = candidates
             .iter()
-            .map(|&(dot, slot)| make_pending_key(dot, slot))
+            .map(|&(dist_sq, slot)| make_pending_key(dist_sq, slot))
             .collect();
         sort_pending(&mut keys);
         let actual: Vec<(u32, u32)> = keys
             .into_iter()
-            .map(|key| (pending_key_dot(key).to_bits(), pending_key_slot(key)))
+            .map(|key| (pending_key_dist_sq(key).to_bits(), pending_key_slot(key)))
             .collect();
         let expected: Vec<(u32, u32)> = expected
             .into_iter()
-            .map(|(dot, slot)| (dot.to_bits(), slot))
+            .map(|(dist_sq, slot)| (dist_sq.to_bits(), slot))
             .collect();
 
         assert_eq!(actual, expected);
-        assert!(make_pending_key(0.0, 0) < make_pending_key(-0.0, 0));
         assert!(make_pending_key(0.5, 2) < make_pending_key(0.5, 7));
     }
 
@@ -476,8 +444,8 @@ mod tests {
     fn incremental_prefixes_match_full_layer_sort() {
         let mut pending: Vec<PendingKey> = (0..257u32)
             .map(|slot| {
-                let dot = ((slot.wrapping_mul(73) % 41) as f32 - 20.0) / 20.0;
-                make_pending_key(dot, slot)
+                let dist_sq = (slot.wrapping_mul(73) % 41) as f32 / 20.0;
+                make_pending_key(dist_sq, slot)
             })
             .collect();
         let mut expected = pending.clone();
@@ -511,13 +479,16 @@ mod tests {
                 assert_ne!(idx, query_idx);
                 assert!(std::mem::replace(&mut unseen[idx], false));
             }
-            let max_unseen = unseen
+            let min_unseen = unseen
                 .iter()
                 .enumerate()
                 .filter(|&(_, &is_unseen)| is_unseen)
-                .map(|(idx, _)| query.dot(points[idx]))
-                .fold(-1.0f32, f32::max);
-            assert!(max_unseen <= layer.unseen_bound + 1e-6);
+                .map(|(idx, _)| {
+                    let p = points[idx];
+                    fp::dist_sq3_f32(query.x, query.y, query.z, p.x, p.y, p.z)
+                })
+                .fold(f32::INFINITY, f32::min);
+            assert!(min_unseen >= layer.unseen_bound);
             frontier.advance();
         }
 
@@ -533,11 +504,11 @@ mod tests {
                 grid.unrestricted_shell_frontier(query, grid.point_indices.len(), &mut scratch);
             let mut best = None;
             while let Some(layer) = frontier.frontier(&mut batch) {
-                let candidate = (layer.first_dot, pending_key_slot(batch[0]));
-                if best.is_none_or(|(dot, _)| candidate.0 > dot) {
+                let candidate = (layer.first_dist_sq, pending_key_slot(batch[0]));
+                if best.is_none_or(|(dist, _)| candidate.0 < dist) {
                     best = Some(candidate);
                 }
-                if best.is_some_and(|(dot, _)| dot >= layer.unseen_bound) {
+                if best.is_some_and(|(dist, _)| dist <= layer.unseen_bound) {
                     break;
                 }
                 frontier.advance();
@@ -552,8 +523,8 @@ mod tests {
             let r = (1.0 - z * z).sqrt();
             Vec3::new((r * angle.cos()) as f32, (r * angle.sin()) as f32, z as f32)
         }));
-        // Repeated points pin the equal-dot, ascending-slot rule. Axis
-        // queries also exercise equal dots in different cells/layers.
+        // Repeated points pin the equal-dist_sq, ascending-slot rule. Axis
+        // queries also exercise equal distances in different cells/layers.
         points.extend([
             Vec3::X,
             Vec3::NEG_X,

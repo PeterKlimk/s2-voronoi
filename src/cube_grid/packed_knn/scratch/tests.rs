@@ -10,8 +10,8 @@ const QUERY_BIN: u8 = 0;
 const LOCAL_SHIFT: u32 = 24;
 const LOCAL_MASK: u32 = (1u32 << LOCAL_SHIFT) - 1;
 
-fn raw_dot(a: glam::Vec3, b: glam::Vec3) -> f32 {
-    crate::fp::dot3_f32(a.x, a.y, a.z, b.x, b.y, b.z)
+fn raw_dist_sq(a: glam::Vec3, b: glam::Vec3) -> f32 {
+    crate::fp::dist_sq3_f32(a.x, a.y, a.z, b.x, b.y, b.z)
 }
 
 fn random_unit_points(n: usize, seed: u64) -> Vec<glam::Vec3> {
@@ -63,12 +63,12 @@ fn expected_safe_slots(
         if (slot as u32) < query_local {
             continue;
         }
-        let dot = raw_dot(query, points[neighbor_idx]);
-        if dot > security {
-            candidates.push((dot, slot as u32));
+        let dist_sq = raw_dist_sq(query, points[neighbor_idx]);
+        if dist_sq < security {
+            candidates.push((dist_sq, slot as u32));
         }
     }
-    candidates.sort_unstable_by(|&(da, sa), &(db, sb)| db.total_cmp(&da).then(sa.cmp(&sb)));
+    candidates.sort_unstable_by(|&(da, sa), &(db, sb)| da.total_cmp(&db).then(sa.cmp(&sb)));
     candidates.into_iter().map(|(_, slot)| slot).collect()
 }
 
@@ -136,7 +136,6 @@ fn aggregate_candidate_work_uses_slow_path() {
 fn packed_chunks_match_safe_bruteforce_order_and_bounds() {
     const N: usize = 384;
     const RES: usize = 10;
-    const EPS: f32 = 1e-5;
     let mut tail_transitions = 0usize;
     for &seed in &[11u64, 37] {
         let points = random_unit_points(N, seed);
@@ -173,7 +172,7 @@ fn packed_chunks_match_safe_bruteforce_order_and_bounds() {
             let security = prepared.security(qi);
             let expected = expected_safe_slots(&grid, &points, query_idx, queries[qi], security);
             let mut emitted = Vec::new();
-            let mut prev_bound = 1.0f32;
+            let mut prev_bound = 0.0f32;
             let mut stage = PackedStage::Chunk0;
 
             loop {
@@ -185,8 +184,8 @@ fn packed_chunks_match_safe_bruteforce_order_and_bounds() {
                 match chunk {
                     Some(chunk) => {
                         assert!(
-                            chunk.unseen_bound <= prev_bound + EPS,
-                            "unseen bound increased for seed={seed}, qi={qi}"
+                            chunk.unseen_bound >= prev_bound,
+                            "unseen bound decreased for seed={seed}, qi={qi}"
                         );
                         prev_bound = chunk.unseen_bound;
                         emitted.extend(
@@ -198,9 +197,9 @@ fn packed_chunks_match_safe_bruteforce_order_and_bounds() {
 
                         if let Some(&next_slot) = expected.get(emitted.len()) {
                             let next_idx = grid.point_indices()[next_slot as usize] as usize;
-                            let next_dot = raw_dot(points[query_idx], points[next_idx]);
+                            let next_dist_sq = raw_dist_sq(points[query_idx], points[next_idx]);
                             assert!(
-                                next_dot <= chunk.unseen_bound + EPS,
+                                next_dist_sq >= chunk.unseen_bound,
                                 "unseen bound was not conservative for seed={seed}, qi={qi}"
                             );
                         }
@@ -233,8 +232,6 @@ fn packed_chunks_match_safe_bruteforce_order_and_bounds() {
 
 #[test]
 fn directed_center_chunk_boundaries_match_safe_bruteforce() {
-    const EPS: f32 = 1e-5;
-
     for n in 1..=40usize {
         // Keep every point in one grid cell while mixing exact duplicates and
         // f32-near-equal normalized positions. This exercises every modulo-8
@@ -285,7 +282,7 @@ fn directed_center_chunk_boundaries_match_safe_bruteforce() {
             let expected =
                 expected_safe_slots(&grid, &points, query_idx, query_slot, prepared.security(qi));
             let mut emitted = Vec::new();
-            let mut prev_bound = 1.0f32;
+            let mut prev_bound = 0.0f32;
             let mut stage = PackedStage::Chunk0;
 
             loop {
@@ -296,8 +293,8 @@ fn directed_center_chunk_boundaries_match_safe_bruteforce() {
                 match prepared.next_chunk(qi, stage, k) {
                     Some(chunk) => {
                         assert!(
-                            chunk.unseen_bound <= prev_bound + EPS,
-                            "unseen bound increased for n={n}, qi={qi}"
+                            chunk.unseen_bound >= prev_bound,
+                            "unseen bound decreased for n={n}, qi={qi}"
                         );
                         prev_bound = chunk.unseen_bound;
                         emitted.extend(

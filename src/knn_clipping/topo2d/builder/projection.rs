@@ -81,6 +81,14 @@ impl FallbackConstraint {
     }
 }
 
+/// Padded squared security chord `(2 sin(theta))^2` for a cell contained in an
+/// angular cap of radius `theta < pi/2`: no site beyond it can cut the cell.
+#[inline]
+fn security_chord_sq(sin_theta: f64) -> f64 {
+    let chord = 2.0 * (sin_theta + crate::tolerances::TERMINATION_ANGLE_PAD);
+    chord * chord * (1.0 + crate::tolerances::TERMINATION_RELATIVE_GUARD)
+}
+
 impl GnomonicBuilder {
     /// Upper bound on the chart's metric stretch: a Gershgorin bound on the
     /// largest eigenvalue of the tangent-axis Gram matrix relative to
@@ -105,8 +113,6 @@ impl GnomonicBuilder {
     }
 
     pub(super) fn new(generator_idx: usize, generator: Vec3) -> Self {
-        let angle_pad = crate::tolerances::TERMINATION_ANGLE_PAD;
-        let (term_sin_pad, term_cos_pad) = angle_pad.sin_cos();
         // Promote the canonicalized f32 bits exactly. Per-builder
         // renormalization would make each chart solve a separately perturbed
         // point set.
@@ -134,8 +140,6 @@ impl GnomonicBuilder {
             use_a: true,
             failed: None,
             generator_raw: generator,
-            term_sin_pad,
-            term_cos_pad,
             term_threshold_cache: 0.0,
             term_cache_valid: false,
             chart_metric_r2_scale,
@@ -252,7 +256,7 @@ impl GnomonicBuilder {
             .map(|constraint| constraint.neighbor_idx as usize)
     }
 
-    pub(crate) fn can_terminate(&mut self, max_unseen_dot_bound: f32) -> bool {
+    pub(crate) fn can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool {
         if !self.is_bounded() || self.vertex_count() < 3 {
             return false;
         }
@@ -261,40 +265,22 @@ impl GnomonicBuilder {
             // Metric-corrected chart radius: `max_r2` scaled by the chart
             // stretch bound dominates the true squared vertex tangent in
             // every direction (see `chart_metric_r2_bound`).
-            let min_cos = if self.current_poly().len == 0 {
-                1.0
-            } else {
-                self.chart_min_cos_bound(self.current_poly().max_r2)
-            };
-            if min_cos <= 0.0 || min_cos > 1.0 {
+            let tan2 = self.current_poly().max_r2 * self.chart_metric_r2_scale;
+            if !tan2.is_finite() {
                 return false;
             }
-
-            let sin_theta = (1.0 - min_cos * min_cos).max(0.0).sqrt();
-            let cos_theta_pad =
-                fp::mul_add_unfused_f64(min_cos, self.term_cos_pad, -sin_theta * self.term_sin_pad);
-            let cos_2max = fp::mul_add_unfused_f64(2.0 * cos_theta_pad, cos_theta_pad, -1.0);
-
-            // kNN bounds raw f32 dots, not normalized cosines. Convert the
-            // angular threshold into that same space using this generator's
-            // exact promoted norm and the conservative global norm endpoint
-            // for once-rounded canonical points. The endpoint reverses for a
-            // negative cosine. Unequal site norms only add the non-negative
-            // radial term (|g|-|n|)^2/2 to a chord bisector, so the equal-norm
-            // angular separation remains a sufficient non-cutting condition.
-            let norm_slack = crate::tolerances::CANONICAL_UNIT_NORM_SLACK;
-            let unseen_norm = if cos_2max >= 0.0 {
-                1.0 - norm_slack
-            } else {
-                1.0 + norm_slack
-            };
-            let raw_dot_scale = self.generator.length() * unseen_norm;
-            self.term_threshold_cache =
-                cos_2max * raw_dot_scale - crate::tolerances::TERMINATION_THRESHOLD_GUARD;
+            // A site at angle >= 2*theta cannot cut a cell of angular radius
+            // theta, and its chord is then at least 2*sin(theta). Working from
+            // sin^2 = tan^2 / (1 + tan^2) avoids forming `1 - tiny`, so the
+            // threshold keeps full relative precision for tiny cells. Unequal
+            // site norms only add the non-negative radial term to a chord
+            // bisector, so the equal-norm condition remains sufficient.
+            let sin_theta = (tan2 / (1.0 + tan2)).sqrt();
+            self.term_threshold_cache = security_chord_sq(sin_theta);
             self.term_cache_valid = true;
         }
 
-        (max_unseen_dot_bound as f64) < self.term_threshold_cache
+        (min_unseen_dist_sq as f64) > self.term_threshold_cache
     }
 }
 
@@ -327,7 +313,7 @@ impl FallbackBuilder {
     }
 
     #[inline]
-    pub(crate) fn can_terminate(&mut self, _max_unseen_dot_bound: f32) -> bool {
+    pub(crate) fn can_terminate(&mut self, _min_unseen_dist_sq: f32) -> bool {
         false
     }
 }
@@ -393,10 +379,10 @@ impl Topo2DBuilder {
         iter
     }
 
-    pub(crate) fn can_terminate(&mut self, max_unseen_dot_bound: f32) -> bool {
+    pub(crate) fn can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool {
         match &mut self.inner {
-            BuilderImpl::Gnomonic(builder) => builder.can_terminate(max_unseen_dot_bound),
-            BuilderImpl::Fallback(builder) => builder.can_terminate(max_unseen_dot_bound),
+            BuilderImpl::Gnomonic(builder) => builder.can_terminate(min_unseen_dist_sq),
+            BuilderImpl::Fallback(builder) => builder.can_terminate(min_unseen_dist_sq),
         }
     }
 }

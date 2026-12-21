@@ -12,7 +12,7 @@
 //!    self). Duplicate emissions across stage boundaries are permitted and
 //!    deduplicated by the consumer.
 //! 2. **Certificates**: every frontier's unseen bound conservatively bounds
-//!    the dot product of every eligible point not yet emitted.
+//!    the squared chord to every eligible point not yet emitted.
 //!
 //! Emission *order* is deliberately not part of this contract (only
 //! approximate nearest-first matters for clipping efficiency), so a frontier
@@ -40,7 +40,6 @@ use crate::policy::PackedNeighborPolicy;
 
 const LOCAL_SHIFT: u32 = 24;
 const LOCAL_MASK: u32 = (1u32 << LOCAL_SHIFT) - 1;
-const DOT_TOL: f32 = 0.0;
 
 struct Harness {
     points: Vec<Vec3>,
@@ -110,12 +109,12 @@ impl Harness {
         PackedSlotLayout::new(&self.slot_gen_map, self.local_shift, self.local_mask)
     }
 
-    fn slot_dot(&self, query_slot: u32, slot: u32) -> f32 {
+    fn slot_dist_sq(&self, query_slot: u32, slot: u32) -> f32 {
         let qi = self.grid.point_indices()[query_slot as usize] as usize;
         let pi = self.grid.point_indices()[slot as usize] as usize;
         let q = self.points[qi];
         let p = self.points[pi];
-        crate::fp::dot3_f32(q.x, q.y, q.z, p.x, p.y, p.z)
+        crate::fp::dist_sq3_f32(q.x, q.y, q.z, p.x, p.y, p.z)
     }
 
     /// Directed-eligible slots for a query, per the cell-mode rules.
@@ -156,11 +155,11 @@ impl Harness {
         let mut batch: Vec<u64> = Vec::new();
 
         let best_unseen = |unseen: &std::collections::HashSet<u32>| -> f32 {
-            // NEG_INFINITY when empty: any bound (including -inf) covers it.
+            // INFINITY when empty: any bound covers it.
             unseen
                 .iter()
-                .map(|&slot| self.slot_dot(query_slot, slot))
-                .fold(f32::NEG_INFINITY, f32::max)
+                .map(|&slot| self.slot_dist_sq(query_slot, slot))
+                .fold(f32::INFINITY, f32::min)
         };
 
         loop {
@@ -179,20 +178,22 @@ impl Harness {
                         unseen.remove(&slot);
                     }
                     assert!(
-                        best_unseen(&unseen) <= result.unseen_bound + DOT_TOL,
+                        best_unseen(&unseen) >= result.unseen_bound,
                         "{name}: batch unseen_bound {} fails to cover an unseen eligible \
-                         point with dot {} (query slot {query_slot})",
+                         point at squared chord {} (query slot {query_slot})",
                         result.unseen_bound,
                         best_unseen(&unseen)
                     );
                     stream.advance_frontier();
                 }
-                DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
+                DirectedNeighborFrontier::UnknownButBounded {
+                    dist_sq_lower_bound,
+                } => {
                     assert!(
-                        best_unseen(&unseen) <= dot_upper_bound + DOT_TOL,
+                        best_unseen(&unseen) >= dist_sq_lower_bound,
                         "{name}: bounded frontier {} fails to cover an unseen eligible \
-                         point with dot {} (query slot {query_slot})",
-                        dot_upper_bound,
+                         point at squared chord {} (query slot {query_slot})",
+                        dist_sq_lower_bound,
                         best_unseen(&unseen)
                     );
                     stream.advance_frontier();

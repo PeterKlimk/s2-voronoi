@@ -196,14 +196,14 @@ fn disabled_welding_preserves_cell_killing_zero_components() {
     assert_eq!(output.report.preprocess.num_merged, 0);
     assert!(output.diagram.weld_map().is_none());
     assert!(output.report.validation.is_strictly_valid());
-    assert_eq!(resolution.exact_zero_edges_detected, 3);
-    assert_eq!(resolution.exact_zero_components_detected, 3);
+    assert_eq!(resolution.exact_zero_edges_detected, 2);
+    assert_eq!(resolution.exact_zero_components_detected, 2);
     assert_eq!(resolution.exact_zero_edges_contracted, 0);
     assert_eq!(resolution.exact_zero_components_contracted, 0);
-    assert_eq!(resolution.cell_killing_components_preserved, 3);
+    assert_eq!(resolution.cell_killing_components_preserved, 2);
     assert_eq!(resolution.topology_rejected_components, 0);
-    assert_eq!(resolution.exact_zero_edges_remaining, 3);
-    assert_eq!(output.report.validation.zero_length_edges, 3);
+    assert_eq!(resolution.exact_zero_edges_remaining, 2);
+    assert_eq!(output.report.validation.zero_length_edges, 2);
     assert!(
         output
             .report
@@ -239,7 +239,7 @@ fn error_policy_names_generators_with_unrepresentable_cells() {
                 generator_indices,
                 remaining_exact_zero_edges,
             } => {
-                assert_eq!(remaining_exact_zero_edges, 3);
+                assert_eq!(remaining_exact_zero_edges, 2);
                 assert!(!generator_indices.is_empty());
                 assert!(generator_indices.windows(2).all(|pair| pair[0] < pair[1]));
                 assert!(generator_indices.iter().all(|&index| index < point_count));
@@ -313,8 +313,8 @@ fn explicit_elision_returns_a_dense_valid_cell_mesh() {
     assert_eq!(resolved.mesh.cell_for_input(10), None);
     assert_eq!(resolved.elision_report.effective_cells_elided, 2);
     assert_eq!(resolved.elision_report.source_inputs_elided, 2);
-    assert_eq!(resolved.elision_report.exact_zero_edges_detected, 3);
-    assert_eq!(resolved.elision_report.exact_zero_components_detected, 3);
+    assert_eq!(resolved.elision_report.exact_zero_edges_detected, 2);
+    assert_eq!(resolved.elision_report.exact_zero_components_detected, 2);
     assert_eq!(resolved.elision_report.degree_two_vertices_suppressed, 2);
     assert!(resolved.elision_report.vertices_removed >= 3);
     assert!(resolved.elision_report.max_suppression_cross_track_radians <= 1.0e-6);

@@ -68,99 +68,49 @@ fn install_bounded_radius(builder: &mut Topo2DBuilder, max_r2: f64) {
     gnomonic.term_cache_valid = false;
 }
 
-fn termination_formula(gnomonic: &GnomonicBuilder, max_r2: f64) -> (f64, f64) {
-    let min_cos = gnomonic.chart_min_cos_bound(max_r2);
-    let sin_theta = (1.0 - min_cos * min_cos).max(0.0).sqrt();
-    let cos_theta_pad = crate::fp::mul_add_unfused_f64(
-        min_cos,
-        gnomonic.term_cos_pad,
-        -sin_theta * gnomonic.term_sin_pad,
-    );
-    let cos_2max = crate::fp::mul_add_unfused_f64(2.0 * cos_theta_pad, cos_theta_pad, -1.0);
-    let unseen_norm = if cos_2max >= 0.0 {
-        1.0 - crate::tolerances::CANONICAL_UNIT_NORM_SLACK
-    } else {
-        1.0 + crate::tolerances::CANONICAL_UNIT_NORM_SLACK
-    };
-    let raw_dot_scale = gnomonic.generator.length() * unseen_norm;
-    let threshold = cos_2max * raw_dot_scale - crate::tolerances::TERMINATION_THRESHOLD_GUARD;
-    (cos_2max, threshold)
+fn termination_formula(gnomonic: &GnomonicBuilder, max_r2: f64) -> f64 {
+    let tan2 = max_r2 * gnomonic.chart_metric_r2_scale;
+    let sin_theta = (tan2 / (1.0 + tan2)).sqrt();
+    let chord = 2.0 * (sin_theta + crate::tolerances::TERMINATION_ANGLE_PAD);
+    chord * chord * (1.0 + crate::tolerances::TERMINATION_RELATIVE_GUARD)
 }
 
 fn max_r2_for_theta(gnomonic: &GnomonicBuilder, theta: f64) -> f64 {
     theta.tan().powi(2) / gnomonic.chart_metric_r2_scale
 }
 
-/// Return the adjacent f32 values that straddle a finite f64 threshold.
-fn f32_straddling(threshold: f64) -> (f32, f32) {
-    let rounded = threshold as f32;
-    if (rounded as f64) < threshold {
-        (rounded, rounded.next_up())
-    } else {
-        (rounded.next_down(), rounded)
-    }
-}
-
 #[test]
-fn cached_termination_threshold_is_strict_across_cos2_regimes() {
-    let angle_pad = crate::tolerances::TERMINATION_ANGLE_PAD;
-    let regimes = [
-        (0.20, Ordering::Greater, "positive"),
-        (
-            std::f64::consts::FRAC_PI_4 - angle_pad - 1.0e-10,
-            Ordering::Greater,
-            "near-zero positive",
-        ),
-        (
-            std::f64::consts::FRAC_PI_4 - angle_pad + 1.0e-10,
-            Ordering::Less,
-            "near-zero negative",
-        ),
-        (1.00, Ordering::Less, "negative"),
-    ];
-
-    for (theta, expected_sign, label) in regimes {
+fn cached_termination_threshold_is_strict_across_cell_scales() {
+    // Includes cells whose 1 - cos is far below f32::EPSILON.
+    for theta in [1.0e-6, 1.0e-4, 0.20, std::f64::consts::FRAC_PI_4, 1.00] {
         let mut builder = Topo2DBuilder::new(0, Vec3::Z);
         let max_r2 = max_r2_for_theta(builder.as_gnomonic(), theta);
         install_bounded_radius(&mut builder, max_r2);
 
-        // Populate the real production cache, then verify it was computed by
-        // the expected sign regime and is stable across repeated probes.
-        assert!(!builder.can_terminate(1.0));
-        let (cos_2max, expected_threshold) = termination_formula(builder.as_gnomonic(), max_r2);
-        assert_eq!(cos_2max.partial_cmp(&0.0), Some(expected_sign), "{label}");
-        assert_eq!(
-            builder.as_gnomonic().term_threshold_cache.to_bits(),
-            expected_threshold.to_bits(),
-            "{label} cache formula"
-        );
-        assert!(
-            cos_2max.abs() < 1.0e-8 || !label.starts_with("near-zero"),
-            "{label} fixture is not close to the sign transition: {cos_2max}"
-        );
-
+        assert!(!builder.can_terminate(0.0));
+        let expected = termination_formula(builder.as_gnomonic(), max_r2);
         let cache = builder.as_gnomonic().term_threshold_cache;
-        let (below, at_or_above) = f32_straddling(cache);
-        assert!((below as f64) < cache, "{label}: lower bracket");
-        assert!((at_or_above as f64) >= cache, "{label}: upper bracket");
-        assert!(builder.can_terminate(below), "{label}: strictly below");
-        assert!(builder.can_terminate(below), "{label}: cached repeat");
+        assert_eq!(cache.to_bits(), expected.to_bits(), "{theta} cache formula");
+        let ideal = (2.0 * theta.sin()).powi(2);
+        assert!(cache > ideal, "{theta}: conservative");
         assert!(
-            !builder.can_terminate(at_or_above),
-            "{label}: equality-or-above must not terminate"
+            cache
+                < ideal * (1.0 + 1.0e-5)
+                    + 16.0 * theta * crate::tolerances::TERMINATION_ANGLE_PAD
+                    + 1.0e-11,
+            "{theta}: tight"
         );
 
-        // Exercise literal equality and both adjacent f32 values. Snapping the
-        // already-computed cache to a representable value isolates the final
-        // strict comparison from the formula's ordinary f64 result.
+        // Isolate the strict comparison at representable neighbors.
         let pivot = cache as f32;
         builder.as_gnomonic_mut().term_threshold_cache = pivot as f64;
+        assert!(builder.can_terminate(pivot.next_up()), "{theta}: next_up");
+        assert!(builder.can_terminate(pivot.next_up()), "{theta}: repeat");
+        assert!(!builder.can_terminate(pivot), "{theta}: equality");
         assert!(
-            builder.can_terminate(pivot.next_down()),
-            "{label}: next_down"
+            !builder.can_terminate(pivot.next_down()),
+            "{theta}: next_down"
         );
-        assert!(!builder.can_terminate(pivot), "{label}: equality");
-        assert!(!builder.can_terminate(pivot.next_up()), "{label}: next_up");
     }
 }
 
@@ -190,50 +140,38 @@ fn canonical_norm_extrema() -> (Vec3, Vec3) {
     (min.1, max.1)
 }
 
+/// The ranked raw f32 squared chord may exceed the ideal unit chord only by
+/// less than the termination guard, at every separation scale and for
+/// generators at both ends of the canonical norm envelope.
 #[test]
-fn termination_uses_sign_dependent_canonical_norm_endpoint() {
+fn raw_squared_chord_error_stays_inside_termination_guard() {
     let (min_norm_point, max_norm_point) = canonical_norm_extrema();
-    let promoted_norm = |p: Vec3| glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64).length();
-    let min_norm = promoted_norm(min_norm_point);
-    let max_norm = promoted_norm(max_norm_point);
     let slack = crate::tolerances::CANONICAL_UNIT_NORM_SLACK;
-    assert!(min_norm < 1.0 && min_norm >= 1.0 - slack, "min={min_norm}");
-    assert!(max_norm > 1.0 && max_norm <= 1.0 + slack, "max={max_norm}");
-    assert!(1.0 - min_norm > 0.25 * slack, "weak minimum fixture");
-    assert!(max_norm - 1.0 > 0.25 * slack, "weak maximum fixture");
-
-    // Prove both extrema are actual once-rounded canonical fixed points.
-    for p in [min_norm_point, max_norm_point] {
-        let d = glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64).normalize();
-        let roundtrip = Vec3::new(d.x as f32, d.y as f32, d.z as f32);
-        assert_eq!(
-            roundtrip.to_array().map(f32::to_bits),
-            p.to_array().map(f32::to_bits)
-        );
-    }
-
-    for generator in [min_norm_point, max_norm_point] {
-        for (theta, positive) in [(0.20, true), (1.00, false)] {
-            let mut builder = Topo2DBuilder::new(0, generator);
-            let max_r2 = max_r2_for_theta(builder.as_gnomonic(), theta);
-            install_bounded_radius(&mut builder, max_r2);
-            assert!(!builder.can_terminate(1.0));
-
-            let gnomonic = builder.as_gnomonic();
-            let (cos_2max, expected) = termination_formula(gnomonic, max_r2);
-            assert_eq!(cos_2max >= 0.0, positive);
-            assert_eq!(gnomonic.term_threshold_cache.to_bits(), expected.to_bits());
-
-            let wrong_unseen_norm = if positive { 1.0 + slack } else { 1.0 - slack };
-            let wrong_raw_dot_scale = gnomonic.generator.length() * wrong_unseen_norm;
-            let wrong =
-                cos_2max * wrong_raw_dot_scale - crate::tolerances::TERMINATION_THRESHOLD_GUARD;
-            assert_ne!(
-                expected.to_bits(),
-                wrong.to_bits(),
-                "endpoint branch must matter"
-            );
-            assert!(expected < wrong, "selected endpoint must be conservative");
+    for g in [min_norm_point, max_norm_point] {
+        assert!((g.as_dvec3().length() - 1.0).abs() <= slack);
+        assert!((g.as_dvec3().length() - 1.0).abs() > 0.25 * slack);
+        let gd = g.as_dvec3().normalize();
+        let axis = gd.any_orthonormal_vector();
+        let axis2 = gd.cross(axis);
+        for exponent in 1..=20 {
+            let gamma = 2.0f64.powi(-exponent);
+            for step in 0..64 {
+                let (s, c) = (step as f64 * 0.1).sin_cos();
+                let dir = axis * c + axis2 * s;
+                let h = canonicalize_test_candidate(gd * gamma.cos() + dir * gamma.sin());
+                let raw = crate::fp::dist_sq3_f32(g.x, g.y, g.z, h.x, h.y, h.z) as f64;
+                // Exact-point angle, not the requested one: rounding `h`
+                // moves the site itself.
+                let ideal = gd.cross(h.as_dvec3().normalize()).length().powi(2);
+                let chord = 2.0 * (1.0 - (1.0 - ideal).max(0.0).sqrt());
+                let guarded = (chord.sqrt() + 2.0 * crate::tolerances::TERMINATION_ANGLE_PAD)
+                    .powi(2)
+                    * (1.0 + crate::tolerances::TERMINATION_RELATIVE_GUARD);
+                assert!(
+                    raw <= guarded,
+                    "gamma=2^-{exponent}: raw={raw} guarded={guarded}"
+                );
+            }
         }
     }
 }
@@ -242,7 +180,7 @@ fn termination_uses_sign_dependent_canonical_norm_endpoint() {
 fn changed_clip_invalidates_cached_termination_threshold() {
     let mut builder = Topo2DBuilder::new(0, Vec3::Z);
     install_bounded_radius(&mut builder, 0.1);
-    assert!(!builder.can_terminate(1.0));
+    assert!(!builder.can_terminate(0.0));
     let old = builder.as_gnomonic().term_threshold_cache;
     assert!(builder.as_gnomonic().term_cache_valid);
 
@@ -258,12 +196,12 @@ fn changed_clip_invalidates_cached_termination_threshold() {
     );
     assert!(!gnomonic.term_cache_valid);
 
-    assert!(!builder.can_terminate(1.0));
+    assert!(!builder.can_terminate(0.0));
     let new = builder.as_gnomonic().term_threshold_cache;
     assert_ne!(new.to_bits(), old.to_bits());
     assert_eq!(
         new.to_bits(),
-        termination_formula(builder.as_gnomonic(), 0.4).1.to_bits()
+        termination_formula(builder.as_gnomonic(), 0.4).to_bits()
     );
 }
 
@@ -982,8 +920,8 @@ fn polar_termination_certificate_soundness() {
         let gamma = 2.0 * (claimed + pad) + 1.0e-6 + (step as f64) * 1.0e-6;
         let c = (gdn * gamma.cos() + tangent * gamma.sin()).normalize();
         let c32 = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
-        let dot = crate::fp::dot3_f32(g.x, g.y, g.z, c32.x, c32.y, c32.z);
-        if !builder.can_terminate(dot) {
+        let dist_sq = crate::fp::dist_sq3_f32(g.x, g.y, g.z, c32.x, c32.y, c32.z);
+        if !builder.can_terminate(dist_sq) {
             continue; // certificate (correctly) refuses; not a candidate
         }
         // Certificate claims: nothing at or beyond this dot can cut the cell.
@@ -1063,8 +1001,8 @@ fn polar_termination_certificate_soundness_elongated() {
         for dir in [e1, -e1] {
             let c = (gdn * gamma.cos() + dir * gamma.sin()).normalize();
             let c32 = Vec3::new(c.x as f32, c.y as f32, c.z as f32);
-            let dot = crate::fp::dot3_f32(g.x, g.y, g.z, c32.x, c32.y, c32.z);
-            if !builder.can_terminate(dot) {
+            let dist_sq = crate::fp::dist_sq3_f32(g.x, g.y, g.z, c32.x, c32.y, c32.z);
+            if !builder.can_terminate(dist_sq) {
                 continue;
             }
             let gn = builder.as_gnomonic();
@@ -1117,7 +1055,7 @@ fn threshold_adjacent_real_cutters_are_unchanged() {
 
         // Populate the production threshold cache before borrowing the
         // polygon used to aim candidates at every extremal direction.
-        assert!(!builder.can_terminate(1.0));
+        assert!(!builder.can_terminate(0.0));
         let threshold_f64 = builder.as_gnomonic().term_threshold_cache;
         let threshold = threshold_f64 as f32;
         let directions = {
@@ -1136,14 +1074,12 @@ fn threshold_adjacent_real_cutters_are_unchanged() {
         };
 
         let generator_unit = generator.as_dvec3().normalize();
-        // Aim at the raw-dot comparison boundary itself. The absolute guard
+        // Aim at the raw comparison boundary itself. The guard
         // intentionally moves this farther out than the purely geometric
         // 2*cell-radius boundary, especially for a tiny cell where d(cos)/dθ
         // is small.
-        let boundary = (threshold_f64 / generator.as_dvec3().length())
-            .clamp(-1.0, 1.0)
-            .acos();
-        let angular_step = (f32::EPSILON as f64) / boundary.sin().abs().max(1.0e-6) / 4.0;
+        let boundary = 2.0 * (0.5 * threshold_f64.sqrt()).min(1.0).asin();
+        let angular_step = (f32::EPSILON as f64) / 4.0;
         let mut accepted_near = 0usize;
         let mut seen = std::collections::HashSet::new();
         for direction in directions {
@@ -1190,7 +1126,7 @@ fn threshold_adjacent_real_cutters_are_unchanged() {
                     if !seen.insert(candidate.to_array().map(f32::to_bits)) {
                         continue;
                     }
-                    let dot = crate::fp::dot3_f32(
+                    let dist_sq = crate::fp::dist_sq3_f32(
                         generator.x,
                         generator.y,
                         generator.z,
@@ -1198,17 +1134,17 @@ fn threshold_adjacent_real_cutters_are_unchanged() {
                         candidate.y,
                         candidate.z,
                     );
-                    if !builder.can_terminate(dot) {
+                    if !builder.can_terminate(dist_sq) {
                         continue;
                     }
                     accepted_total += 1;
-                    if (dot - threshold).abs() <= 32.0 * f32::EPSILON {
+                    if (dist_sq - threshold).abs() <= 32.0 * f32::EPSILON {
                         accepted_near += 1;
                     }
                     assert!(
                         builder.candidate_would_be_unchanged(candidate),
                         "{label}: accepted threshold candidate cuts: \
-                         dot={dot:?}, threshold={threshold:?}, gamma={gamma:?}, \
+                         dist_sq={dist_sq:?}, threshold={threshold:?}, gamma={gamma:?}, \
                          candidate={candidate:?}"
                     );
                 }

@@ -97,16 +97,17 @@ pub(crate) const MIN_PROJECTION_COS: f64 = 8.0 * f32::EPSILON as f64;
 /// bounds). Same f32-granularity scale as `MIN_PROJECTION_COS`.
 pub(crate) const TERMINATION_ANGLE_PAD: f64 = 8.0 * f32::EPSILON as f64;
 
-/// Absolute guard subtracted from the cached termination threshold. This is
-/// the empirical combined reserve for the double-angle/scale computation and
-/// the raw-f32 dot comparison; AUD-011 tracks the remaining composed
-/// forward-error derivation.
-pub(crate) const TERMINATION_THRESHOLD_GUARD: f64 = 3.0 * f32::EPSILON as f64;
+/// Relative guard on the squared-chord termination threshold. Covers the
+/// norm slack of both raw f32 points and the f32 rounding of the ranked
+/// squared chord. The `(|g| - |n|)^2` radial term is absolute but far below
+/// the contribution of `TERMINATION_ANGLE_PAD`.
+pub(crate) const TERMINATION_RELATIVE_GUARD: f64 = 16.0 * f32::EPSILON as f64;
 
 /// Norm envelope for a point normalized in f64 and rounded once to f32 by
 /// `canonicalize_unit_points`. Componentwise roundoff gives a tighter bound;
-/// one f32 epsilon is retained here so the termination certificate can map a
-/// normalized angular threshold back into the raw-dot space used by kNN.
+/// one f32 epsilon is retained here. The relative guards on squared chords
+/// cover twice this slack; tests pin that relationship.
+#[cfg(test)]
 pub(crate) const CANONICAL_UNIT_NORM_SLACK: f64 = f32::EPSILON as f64;
 
 /// Relative inflation applied to the gnomonic chart's squared-radius metric
@@ -247,14 +248,15 @@ pub(crate) const GRID_PLANE_PAD: f32 = 1e-6;
 /// in promoted f64 arithmetic.
 pub(crate) const GRID_CAP_ANGULAR_PAD: f32 = 1e-5;
 
-/// Absolute inflation on dot bounds exported by the kNN stream. Some bounds
-/// are spherical-cosine/chord bounds while the stream ranks the once-rounded
-/// canonical f32 points by raw f32 dot. The norm conversion plus dot/bound
-/// arithmetic can otherwise leave a theoretical frontier one ulp below an
-/// unseen raw dot (caught by `nn_contract_dense_single_cell`). Four ulps keep
-/// the public internal contract genuinely upper-bounding, rather than relying
-/// on the termination certificate's separate guard.
-pub(crate) const GRID_DOT_BOUND_PAD: f32 = 4.0 * f32::EPSILON;
+/// Relative deflation of squared-chord lower bounds derived from cell caps.
+/// Ranking uses the raw f32 squared chord between once-rounded canonical
+/// points, whose error against the ideal spherical chord is purely relative:
+/// two norm slacks plus a few f32 roundings. A relative pad stays negligible
+/// at every point spacing, unlike an absolute one.
+pub(crate) const GRID_DIST_SQ_RELATIVE_PAD: f64 = 16.0 * f32::EPSILON as f64;
+
+/// Squared-chord ceiling meaning "nothing lies beyond this bound".
+pub(crate) const MAX_DIST_SQ: f32 = 4.0;
 
 // === Validation (exact-invariant checks) ===
 

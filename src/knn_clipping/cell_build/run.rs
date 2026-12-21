@@ -646,7 +646,7 @@ trait DirectStreamBuilder {
         neighbor: Vec3,
     ) -> DirectClipOutcome;
     fn stream_is_bounded(&self) -> bool;
-    fn stream_can_terminate(&mut self, max_unseen_dot_bound: f32) -> bool;
+    fn stream_can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool;
 }
 
 impl DirectStreamBuilder for crate::knn_clipping::topo2d::builder::GnomonicBuilder {
@@ -679,8 +679,8 @@ impl DirectStreamBuilder for crate::knn_clipping::topo2d::builder::GnomonicBuild
     }
 
     #[inline(always)]
-    fn stream_can_terminate(&mut self, max_unseen_dot_bound: f32) -> bool {
-        self.can_terminate(max_unseen_dot_bound)
+    fn stream_can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool {
+        self.can_terminate(min_unseen_dist_sq)
     }
 }
 
@@ -707,8 +707,8 @@ impl DirectStreamBuilder for crate::knn_clipping::topo2d::builder::FallbackBuild
     }
 
     #[inline(always)]
-    fn stream_can_terminate(&mut self, max_unseen_dot_bound: f32) -> bool {
-        self.can_terminate(max_unseen_dot_bound)
+    fn stream_can_terminate(&mut self, min_unseen_dist_sq: f32) -> bool {
+        self.can_terminate(min_unseen_dist_sq)
     }
 }
 
@@ -810,8 +810,8 @@ fn clip_batch_direct<const SHELL: bool, B: DirectStreamBuilder>(
             && clip_result == crate::knn_clipping::topo2d::types::ClipResult::Unchanged
         {
             let bound = if pos + 1 < batch.n {
-                let next_dot = crate::cube_grid::neighbor_key_dot(frontier_keys[pos + 1]);
-                complete_exact_bound(next_dot, batch.unseen_bound)
+                let next_dist_sq = crate::cube_grid::neighbor_key_dist_sq(frontier_keys[pos + 1]);
+                complete_exact_bound(next_dist_sq, batch.unseen_bound)
             } else {
                 batch.unseen_bound
             };
@@ -974,10 +974,12 @@ fn consume_stream(
                     );
                 }
             }
-            DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
+            DirectedNeighborFrontier::UnknownButBounded {
+                dist_sq_lower_bound,
+            } => {
                 // Only packed stages produce bounded-unknown frontiers; the
                 // takeover always emits exact layers.
-                if phase.builder.is_bounded() && phase.builder.can_terminate(dot_upper_bound) {
+                if phase.builder.is_bounded() && phase.builder.can_terminate(dist_sq_lower_bound) {
                     #[cfg(test)]
                     counters.record_termination_checkpoint(TerminationCheckpoint::PackedPostBatch);
                     counters.terminated = true;

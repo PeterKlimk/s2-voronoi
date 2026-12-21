@@ -16,7 +16,7 @@ pub(crate) enum DirectedNeighborBatchSource {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DirectedNeighborBatch {
     pub(crate) n: usize,
-    pub(crate) first_dot: f32,
+    pub(crate) first_dist_sq: f32,
     pub(crate) unseen_bound: f32,
     pub(crate) source: DirectedNeighborBatchSource,
 }
@@ -24,7 +24,7 @@ pub(crate) struct DirectedNeighborBatch {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DirectedNeighborFrontier {
     ExactBatch(DirectedNeighborBatch),
-    UnknownButBounded { dot_upper_bound: f32 },
+    UnknownButBounded { dist_sq_lower_bound: f32 },
     Exhausted,
 }
 
@@ -38,7 +38,7 @@ enum StreamStage {
 #[derive(Debug, Clone)]
 enum CachedFrontier {
     ExactBatch(DirectedNeighborBatch),
-    UnknownButBounded { dot_upper_bound: f32 },
+    UnknownButBounded { dist_sq_lower_bound: f32 },
     Exhausted,
 }
 
@@ -115,10 +115,12 @@ impl<'a, 'm, 'p, 'g> DirectedNeighborStream<'a, 'm, 'p, 'g> {
                     );
                     return DirectedNeighborFrontier::ExactBatch(*batch);
                 }
-                CachedFrontier::UnknownButBounded { dot_upper_bound } => {
+                CachedFrontier::UnknownButBounded {
+                    dist_sq_lower_bound,
+                } => {
                     out.clear();
                     return DirectedNeighborFrontier::UnknownButBounded {
-                        dot_upper_bound: *dot_upper_bound,
+                        dist_sq_lower_bound: *dist_sq_lower_bound,
                     };
                 }
                 CachedFrontier::Exhausted => {
@@ -145,17 +147,22 @@ impl<'a, 'm, 'p, 'g> DirectedNeighborStream<'a, 'm, 'p, 'g> {
                             };
                             let batch = DirectedNeighborBatch {
                                 n: batch.n,
-                                first_dot: batch.first_dot,
+                                first_dist_sq: batch.first_dist_sq,
                                 unseen_bound: batch.unseen_bound,
                                 source,
                             };
                             self.cached_frontier = Some(CachedFrontier::ExactBatch(batch));
                             return DirectedNeighborFrontier::ExactBatch(batch);
                         }
-                        PackedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
-                            self.cached_frontier =
-                                Some(CachedFrontier::UnknownButBounded { dot_upper_bound });
-                            return DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound };
+                        PackedNeighborFrontier::UnknownButBounded {
+                            dist_sq_lower_bound,
+                        } => {
+                            self.cached_frontier = Some(CachedFrontier::UnknownButBounded {
+                                dist_sq_lower_bound,
+                            });
+                            return DirectedNeighborFrontier::UnknownButBounded {
+                                dist_sq_lower_bound,
+                            };
                         }
                         PackedNeighborFrontier::Exhausted => {
                             self.packed_safe_exhausted |= packed.safe_exhausted();
@@ -169,7 +176,7 @@ impl<'a, 'm, 'p, 'g> DirectedNeighborStream<'a, 'm, 'p, 'g> {
                     if let Some(shell_batch) = self.takeover.frontier(out) {
                         let batch = DirectedNeighborBatch {
                             n: shell_batch.n,
-                            first_dot: shell_batch.first_dot,
+                            first_dist_sq: shell_batch.first_dist_sq,
                             unseen_bound: shell_batch.unseen_bound,
                             source: DirectedNeighborBatchSource::ShellExpand,
                         };
@@ -336,8 +343,8 @@ mod tests {
             if (slot as u32) < query_local {
                 continue;
             }
-            let dot = query.dot(points[neighbor_idx]);
-            let dist_sq = (2.0 - 2.0 * dot).max(0.0);
+            let p = points[neighbor_idx];
+            let dist_sq = crate::fp::dist_sq3_f32(query.x, query.y, query.z, p.x, p.y, p.z);
             candidates.push((dist_sq, slot as u32));
         }
         candidates.sort_unstable_by(|&(da, sa), &(db, sb)| da.total_cmp(&db).then(sa.cmp(&sb)));
@@ -428,7 +435,7 @@ mod tests {
                 DirectedNeighborFrontier::ExactBatch(third_batch),
             ) => {
                 assert!(
-                    third_batch.first_dot <= first_batch.unseen_bound + 1e-6,
+                    third_batch.first_dist_sq >= first_batch.unseen_bound,
                     "advanced frontier exact batch should not outrank previous unseen bound: first={:?}, third={:?}",
                     first_batch,
                     third_batch,
@@ -436,13 +443,15 @@ mod tests {
             }
             (
                 DirectedNeighborFrontier::ExactBatch(first_batch),
-                DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound },
+                DirectedNeighborFrontier::UnknownButBounded {
+                    dist_sq_lower_bound,
+                },
             ) => {
                 assert!(
-                    dot_upper_bound <= first_batch.unseen_bound + 1e-6,
+                    dist_sq_lower_bound >= first_batch.unseen_bound,
                     "advanced frontier bound should not exceed previous unseen bound: first={:?}, bound={}",
                     first_batch,
-                    dot_upper_bound,
+                    dist_sq_lower_bound,
                 );
             }
             (DirectedNeighborFrontier::ExactBatch(_), DirectedNeighborFrontier::Exhausted) => {}
@@ -513,14 +522,16 @@ mod tests {
                     let mut stage_history = Vec::new();
 
                     loop {
-                        let best_unseen_dot = expected
+                        let best_unseen_dist_sq = expected
                             .iter()
                             .find_map(|&slot| {
                                 let neighbor_idx = grid.point_indices()[slot as usize] as usize;
-                                (!seen[neighbor_idx])
-                                    .then(|| points[query_idx].dot(points[neighbor_idx]))
+                                (!seen[neighbor_idx]).then(|| {
+                                    let (q, p) = (points[query_idx], points[neighbor_idx]);
+                                    crate::fp::dist_sq3_f32(q.x, q.y, q.z, p.x, p.y, p.z)
+                                })
                             })
-                            .unwrap_or(-1.0);
+                            .unwrap_or(f32::INFINITY);
                         match stream.frontier(&mut batch) {
                             DirectedNeighborFrontier::ExactBatch(result) => {
                                 let keys = stream.exact_keys(&batch);
@@ -535,15 +546,17 @@ mod tests {
                                 }
                                 stream.advance_frontier();
                             }
-                            DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
+                            DirectedNeighborFrontier::UnknownButBounded {
+                                dist_sq_lower_bound,
+                            } => {
                                 let mut recovered = stream.completed_packed_keys().to_vec();
                                 recovered.sort_unstable();
                                 stage_history.sort_unstable();
                                 assert_eq!(recovered, stage_history);
                                 stage_history.clear();
                                 assert!(
-                                    best_unseen_dot <= dot_upper_bound + 1e-6,
-                                    "frontier bound underestimated best unseen neighbor for seed={seed}, qi={qi}"
+                                    best_unseen_dist_sq >= dist_sq_lower_bound,
+                                    "frontier bound overestimated best unseen neighbor for seed={seed}, qi={qi}"
                                 );
                                 stream.advance_frontier();
                             }

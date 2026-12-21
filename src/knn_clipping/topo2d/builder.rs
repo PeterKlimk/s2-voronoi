@@ -76,8 +76,6 @@ pub(crate) struct GnomonicBuilder {
     /// Raw canonicalized f32 generator coordinates, retained so fallback
     /// reconstruction can seed an equivalent builder.
     pub(crate) generator_raw: glam::Vec3,
-    term_sin_pad: f64,
-    term_cos_pad: f64,
     term_threshold_cache: f64,
     term_cache_valid: bool,
     /// Chart metric stretch bound folded into every angular-radius use

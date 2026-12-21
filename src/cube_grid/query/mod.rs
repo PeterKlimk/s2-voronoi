@@ -17,7 +17,8 @@ use std::sync::Arc;
 use super::{face_uv_to_cell, point_to_face_uv, CubeMapGrid, CubeMapGridScratch, GridTopology};
 
 /// Exact nearest-neighbor ordering key carried between selection and consumers.
-/// The low word is the grid slot; the high word encodes descending f32 dot order.
+/// The low word is the grid slot; the high word is the raw bits of the
+/// non-negative f32 squared chord, so ascending keys are nearest-first.
 pub(crate) type NeighborKey = u64;
 
 #[inline(always)]
@@ -26,15 +27,8 @@ pub(crate) fn neighbor_key_slot(key: NeighborKey) -> u32 {
 }
 
 #[inline(always)]
-pub(crate) fn neighbor_key_dot(key: NeighborKey) -> f32 {
-    let desc = (key >> 32) as u32;
-    let ord = !desc;
-    let bits = if ord & 0x8000_0000 != 0 {
-        ord ^ 0x8000_0000
-    } else {
-        !ord
-    };
-    f32::from_bits(bits)
+pub(crate) fn neighbor_key_dist_sq(key: NeighborKey) -> f32 {
+    f32::from_bits((key >> 32) as u32)
 }
 
 impl CubeMapGrid {
@@ -199,7 +193,11 @@ impl CubeMapGrid {
     ///
     /// Uses a spherical cap that contains the cell and triangle inequality on the sphere.
     #[inline]
-    pub(super) fn cell_min_dist_sq(&self, query_unit: glam::DVec3, cell: usize) -> f32 {
+    pub(in crate::cube_grid) fn cell_min_dist_sq(
+        &self,
+        query_unit: glam::DVec3,
+        cell: usize,
+    ) -> f32 {
         // Evaluate the angular center distance from normalized promoted-f32
         // vectors. A raw f32 center dot can round to exactly -1 for a merely
         // near-antipodal query; deriving sin(d) from that endpoint loses an
@@ -209,8 +207,14 @@ impl CubeMapGrid {
         let cos_d =
             (query_unit.dot(center) * self.topology.cell_center_inv_norms[cell]).clamp(-1.0, 1.0);
 
-        let cos_r = self.topology.cell_cos_radius[cell] as f64;
+        // Rederive the cosine from the (padded) sine: the stored f32 cosine
+        // is only good to an absolute ~6e-8, which swamps squared distances
+        // on fine grids.
         let sin_r = self.topology.cell_sin_radius[cell] as f64;
+        let cos_r = (1.0 - sin_r * sin_r)
+            .max(0.0)
+            .sqrt()
+            .copysign(self.topology.cell_cos_radius[cell] as f64);
 
         // If the query direction is within the cell's cap, the minimum distance can be 0.
         if cos_d > cos_r {
@@ -220,35 +224,29 @@ impl CubeMapGrid {
         // cos(d - r) = cos d cos r + sin d sin r
         let sin_d = (1.0 - cos_d * cos_d).max(0.0).sqrt();
         let max_dot_upper = (cos_d * cos_r + sin_d * sin_r).clamp(-1.0, 1.0);
-        (2.0 - 2.0 * max_dot_upper) as f32
+        ((2.0 - 2.0 * max_dot_upper) * (1.0 - crate::tolerances::GRID_DIST_SQ_RELATIVE_PAD)) as f32
     }
 }
 
 #[cfg(test)]
 mod neighbor_key_tests {
-    use super::{neighbor_key_dot, neighbor_key_slot, NeighborKey};
+    use super::{neighbor_key_dist_sq, neighbor_key_slot, NeighborKey};
 
-    fn encode(dot: f32, slot: u32) -> NeighborKey {
-        let bits = dot.to_bits();
-        let ordered = if bits & 0x8000_0000 != 0 {
-            !bits
-        } else {
-            bits ^ 0x8000_0000
-        };
-        ((!ordered as u64) << 32) | u64::from(slot)
+    fn encode(dist_sq: f32, slot: u32) -> NeighborKey {
+        (u64::from(dist_sq.to_bits()) << 32) | u64::from(slot)
     }
 
     #[test]
-    fn neighbor_key_codec_preserves_finite_dot_bits_and_slot_ties() {
-        for dot in [-1.0f32, -0.5, -0.0, 0.0, f32::from_bits(1), 0.5, 1.0] {
+    fn neighbor_key_codec_preserves_distance_bits_and_slot_ties() {
+        for dist_sq in [0.0, f32::from_bits(1), 1e-12, 0.5, 4.0] {
             for slot in [0, 1, u32::MAX] {
-                let key = encode(dot, slot);
-                assert_eq!(neighbor_key_dot(key).to_bits(), dot.to_bits());
+                let key = encode(dist_sq, slot);
+                assert_eq!(neighbor_key_dist_sq(key).to_bits(), dist_sq.to_bits());
                 assert_eq!(neighbor_key_slot(key), slot);
             }
         }
 
-        assert!(encode(0.75, 3) < encode(0.5, 3));
+        assert!(encode(0.5, 3) < encode(0.75, 3));
         assert!(encode(0.5, 3) < encode(0.5, 4));
     }
 }

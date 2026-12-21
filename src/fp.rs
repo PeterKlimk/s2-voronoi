@@ -30,6 +30,18 @@ pub(crate) fn dot3_f32(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> 
     mul_add_unfused_f32(az, bz, ab)
 }
 
+/// Squared chord length between two f32 points.
+///
+/// Neighbor ranking uses this instead of a dot product: `1 - dot` is
+/// `d^2 / 2`, so an f32 dot loses all neighbor ordering once spacing
+/// approaches `sqrt(f32::EPSILON)`. Coordinate differences of nearby points
+/// are exact or nearly so, which keeps the *relative* error at a few ulps.
+#[inline]
+pub(crate) fn dist_sq3_f32(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    let (dx, dy, dz) = (ax - bx, ay - by, az - bz);
+    (dx * dx + dy * dy) + dz * dz
+}
+
 /// Eight candidate points in SoA form, loaded once and dotted against many
 /// queries (the load hoisting is load-bearing in the packed kNN hot loops).
 pub(crate) struct PointChunk8 {
@@ -63,12 +75,18 @@ impl PointChunk8 {
         Dots8(backend::dot3(self.x, self.y, self.z, qx, qy, qz))
     }
 
-    /// Dot two candidate chunks against one query, sharing its broadcast
+    /// Lane-wise squared chord lengths (see [`dist_sq3_f32`]).
+    #[inline]
+    pub(crate) fn dist_sqs(&self, qx: f32, qy: f32, qz: f32) -> Dots8 {
+        Dots8(backend::dist_sq3(self.x, self.y, self.z, qx, qy, qz))
+    }
+
+    /// Measure two candidate chunks against one query, sharing its broadcast
     /// values. The packed ring walk consumes adjacent chunks this way so the
     /// query coordinates and threshold setup are paid once per 16 candidates.
     #[inline]
-    pub(crate) fn dots_pair(&self, other: &Self, qx: f32, qy: f32, qz: f32) -> (Dots8, Dots8) {
-        let (a, b) = backend::dot3_pair(
+    pub(crate) fn dist_sqs_pair(&self, other: &Self, qx: f32, qy: f32, qz: f32) -> (Dots8, Dots8) {
+        let (a, b) = backend::dist_sq3_pair(
             self.x, self.y, self.z, other.x, other.y, other.z, qx, qy, qz,
         );
         (Dots8(a), Dots8(b))
@@ -76,10 +94,10 @@ impl PointChunk8 {
 }
 
 impl Dots8 {
-    /// Bitmask of lanes with dot > threshold (lane i -> bit i).
+    /// Bitmask of lanes strictly below `threshold` (lane i -> bit i).
     #[inline]
-    pub(crate) fn mask_gt(&self, threshold: f32) -> u32 {
-        backend::mask_gt(self.0, threshold)
+    pub(crate) fn mask_lt(&self, threshold: f32) -> u32 {
+        backend::mask_lt(self.0, threshold)
     }
 
     #[inline]
@@ -103,7 +121,7 @@ pub(crate) fn squared_deltas_mask_lt8(
 }
 
 /// Convert eight positive finite inward-plane distances to conservative
-/// outside-dot thresholds. The returned mask marks lanes where this interior
+/// lower bounds on the squared chord to anything outside (`chord >= sine`). The returned mask marks lanes where this interior
 /// formula is valid; callers retain their geometric fallback for other lanes.
 #[inline]
 #[cfg(any(test, all(target_feature = "avx2", not(feature = "simd_scalar"))))]
@@ -149,7 +167,7 @@ pub(crate) fn signed_dists_mask4(
 mod backend {
     #[cfg(any(test, target_feature = "avx2"))]
     use wide::CmpLe;
-    use wide::{f32x8, f64x4, CmpGe, CmpGt};
+    use wide::{f32x8, f64x4, CmpGe, CmpGt, CmpLt};
 
     pub(super) type V = f32x8;
 
@@ -167,8 +185,16 @@ mod backend {
     }
 
     #[inline]
+    pub(super) fn dist_sq3(x: V, y: V, z: V, qx: f32, qy: f32, qz: f32) -> V {
+        let dx = x - f32x8::splat(qx);
+        let dy = y - f32x8::splat(qy);
+        let dz = z - f32x8::splat(qz);
+        (dx * dx + dy * dy) + dz * dz
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dot3_pair(
+    pub(super) fn dist_sq3_pair(
         ax: V,
         ay: V,
         az: V,
@@ -182,12 +208,17 @@ mod backend {
         let qx = f32x8::splat(qx);
         let qy = f32x8::splat(qy);
         let qz = f32x8::splat(qz);
-        ((ax * qx + ay * qy) + az * qz, (bx * qx + by * qy) + bz * qz)
+        let (adx, ady, adz) = (ax - qx, ay - qy, az - qz);
+        let (bdx, bdy, bdz) = (bx - qx, by - qy, bz - qz);
+        (
+            (adx * adx + ady * ady) + adz * adz,
+            (bdx * bdx + bdy * bdy) + bdz * bdz,
+        )
     }
 
     #[inline]
-    pub(super) fn mask_gt(v: V, threshold: f32) -> u32 {
-        v.cmp_gt(f32x8::splat(threshold)).move_mask() as u32 & 0xff
+    pub(super) fn mask_lt(v: V, threshold: f32) -> u32 {
+        v.cmp_lt(f32x8::splat(threshold)).move_mask() as u32 & 0xff
     }
 
     #[inline]
@@ -210,7 +241,7 @@ mod backend {
         let zero = f32x8::ZERO;
         let valid = v.cmp_gt(zero) & v.abs().cmp_le(f32x8::splat(f32::MAX));
         let s = (v - f32x8::splat(pad)).max(zero).min(f32x8::ONE);
-        let threshold = (f32x8::ONE - s * s).max(zero).sqrt();
+        let threshold = s * s;
         (threshold.to_array(), valid.move_mask() as u32 & 0xff)
     }
 
@@ -267,7 +298,9 @@ mod backend {
 
 #[cfg(test)]
 mod tests {
-    use super::{dot3_f32, interior_security_thresholds8, squared_deltas_mask_lt8, PointChunk8};
+    use super::{
+        dist_sq3_f32, interior_security_thresholds8, squared_deltas_mask_lt8, PointChunk8,
+    };
 
     #[test]
     fn point_chunk_dot_and_strict_mask_match_scalar_at_adjacent_thresholds() {
@@ -302,23 +335,26 @@ mod tests {
             0.15625,
         ];
         let (qx, qy, qz) = (0.577_350_26, -0.707_106_77, 0.408_248_3);
-        let dots = PointChunk8::from_arrays(xs, ys, zs).dots(qx, qy, qz);
+        let dots = PointChunk8::from_arrays(xs, ys, zs).dist_sqs(qx, qy, qz);
         let other = PointChunk8::from_arrays(zs, xs, ys);
         let (paired_dots, paired_other) =
-            PointChunk8::from_arrays(xs, ys, zs).dots_pair(&other, qx, qy, qz);
+            PointChunk8::from_arrays(xs, ys, zs).dist_sqs_pair(&other, qx, qy, qz);
         let lanes = dots.to_array();
 
         assert_eq!(paired_dots.to_array(), lanes);
-        assert_eq!(paired_other.to_array(), other.dots(qx, qy, qz).to_array());
+        assert_eq!(
+            paired_other.to_array(),
+            other.dist_sqs(qx, qy, qz).to_array()
+        );
 
         for lane in 0..8 {
-            let scalar = dot3_f32(xs[lane], ys[lane], zs[lane], qx, qy, qz);
+            let scalar = dist_sq3_f32(xs[lane], ys[lane], zs[lane], qx, qy, qz);
             assert_eq!(lanes[lane].to_bits(), scalar.to_bits(), "lane {lane}");
 
             let bit = 1u32 << lane;
-            assert_ne!(dots.mask_gt(scalar.next_down()) & bit, 0, "lane {lane}");
-            assert_eq!(dots.mask_gt(scalar) & bit, 0, "lane {lane}");
-            assert_eq!(dots.mask_gt(scalar.next_up()) & bit, 0, "lane {lane}");
+            assert_eq!(dots.mask_lt(scalar.next_down()) & bit, 0, "lane {lane}");
+            assert_eq!(dots.mask_lt(scalar) & bit, 0, "lane {lane}");
+            assert_ne!(dots.mask_lt(scalar.next_up()) & bit, 0, "lane {lane}");
         }
     }
 
@@ -339,7 +375,7 @@ mod tests {
         assert_eq!(mask, 0b0001_1111);
         for lane in 0..5 {
             let s = (input[lane] - pad).clamp(0.0, 1.0);
-            let expected = (1.0 - s * s).max(0.0).sqrt();
+            let expected = s * s;
             assert_eq!(actual[lane].to_bits(), expected.to_bits(), "lane {lane}");
         }
 
@@ -394,8 +430,13 @@ mod backend {
     }
 
     #[inline]
+    pub(super) fn dist_sq3(x: V, y: V, z: V, qx: f32, qy: f32, qz: f32) -> V {
+        std::array::from_fn(|i| super::dist_sq3_f32(x[i], y[i], z[i], qx, qy, qz))
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dot3_pair(
+    pub(super) fn dist_sq3_pair(
         ax: V,
         ay: V,
         az: V,
@@ -406,14 +447,17 @@ mod backend {
         qy: f32,
         qz: f32,
     ) -> (V, V) {
-        (dot3(ax, ay, az, qx, qy, qz), dot3(bx, by, bz, qx, qy, qz))
+        (
+            dist_sq3(ax, ay, az, qx, qy, qz),
+            dist_sq3(bx, by, bz, qx, qy, qz),
+        )
     }
 
     #[inline]
-    pub(super) fn mask_gt(v: V, threshold: f32) -> u32 {
+    pub(super) fn mask_lt(v: V, threshold: f32) -> u32 {
         let mut bits = 0u32;
         for (i, &d) in v.iter().enumerate() {
-            bits |= u32::from(d > threshold) << i;
+            bits |= u32::from(d < threshold) << i;
         }
         bits
     }
@@ -441,7 +485,7 @@ mod backend {
         for i in 0..8 {
             if v[i] > 0.0 && v[i].is_finite() {
                 let s = (v[i] - pad).clamp(0.0, 1.0);
-                out[i] = (1.0 - s * s).max(0.0).sqrt();
+                out[i] = s * s;
                 valid |= 1 << i;
             }
         }

@@ -127,7 +127,7 @@ enum PackedStage {
 #[derive(Debug, Clone, Copy)]
 struct PackedChunk {
     n: usize,
-    first_dot: f32,
+    first_dist_sq: f32,
     unseen_bound: f32,
     keys_start: usize,
 }
@@ -141,7 +141,7 @@ pub(crate) enum PackedNeighborBatchSource {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PackedNeighborBatch {
     pub(crate) n: usize,
-    pub(crate) first_dot: f32,
+    pub(crate) first_dist_sq: f32,
     pub(crate) unseen_bound: f32,
     pub(crate) source: PackedNeighborBatchSource,
     keys_start: usize,
@@ -150,14 +150,14 @@ pub(crate) struct PackedNeighborBatch {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PackedNeighborFrontier {
     ExactBatch(PackedNeighborBatch),
-    UnknownButBounded { dot_upper_bound: f32 },
+    UnknownButBounded { dist_sq_lower_bound: f32 },
     Exhausted,
 }
 
 #[derive(Debug, Clone)]
 enum CachedFrontier {
     ExactBatch(PackedNeighborBatch),
-    UnknownButBounded { dot_upper_bound: f32 },
+    UnknownButBounded { dist_sq_lower_bound: f32 },
     Exhausted,
 }
 
@@ -229,9 +229,11 @@ impl<'a, 'p, 'g> PackedQuery<'a, 'p, 'g> {
                 CachedFrontier::ExactBatch(batch) => {
                     return PackedNeighborFrontier::ExactBatch(*batch);
                 }
-                CachedFrontier::UnknownButBounded { dot_upper_bound } => {
+                CachedFrontier::UnknownButBounded {
+                    dist_sq_lower_bound,
+                } => {
                     return PackedNeighborFrontier::UnknownButBounded {
-                        dot_upper_bound: *dot_upper_bound,
+                        dist_sq_lower_bound: *dist_sq_lower_bound,
                     };
                 }
                 CachedFrontier::Exhausted => {
@@ -260,7 +262,7 @@ impl<'a, 'p, 'g> PackedQuery<'a, 'p, 'g> {
         if let Some(chunk) = self.prepared.next_chunk(self.query_index, stage, k) {
             let batch = PackedNeighborBatch {
                 n: chunk.n,
-                first_dot: chunk.first_dot,
+                first_dist_sq: chunk.first_dist_sq,
                 unseen_bound: chunk.unseen_bound,
                 source,
                 keys_start: chunk.keys_start,
@@ -276,15 +278,19 @@ impl<'a, 'p, 'g> PackedQuery<'a, 'p, 'g> {
             return PackedNeighborFrontier::ExactBatch(batch);
         }
 
-        let dot_upper_bound = if self.stage == PackedQueryStage::Chunk0
+        let dist_sq_lower_bound = if self.stage == PackedQueryStage::Chunk0
             && self.prepared.tail_possible(self.query_index)
         {
             self.prepared.tail_upper_bound(self.query_index)
         } else {
             self.prepared.resume_security(self.query_index)
-        } + crate::tolerances::GRID_DOT_BOUND_PAD;
-        self.cached_frontier = Some(CachedFrontier::UnknownButBounded { dot_upper_bound });
-        PackedNeighborFrontier::UnknownButBounded { dot_upper_bound }
+        };
+        self.cached_frontier = Some(CachedFrontier::UnknownButBounded {
+            dist_sq_lower_bound,
+        });
+        PackedNeighborFrontier::UnknownButBounded {
+            dist_sq_lower_bound,
+        }
     }
 
     /// All keys emitted by the stage ending at the cached bounded frontier.

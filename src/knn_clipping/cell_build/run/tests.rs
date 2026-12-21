@@ -509,8 +509,10 @@ fn probe_early_extraction_cell(
                         );
                     }
                 }
-                DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
-                    if ctx.builder.is_bounded() && ctx.builder.can_terminate(dot_upper_bound) {
+                DirectedNeighborFrontier::UnknownButBounded {
+                    dist_sq_lower_bound,
+                } => {
+                    if ctx.builder.is_bounded() && ctx.builder.can_terminate(dist_sq_lower_bound) {
                         counters.terminated = true;
                     } else {
                         ctx.attempted_neighbors.record_packed_stage(&stream);

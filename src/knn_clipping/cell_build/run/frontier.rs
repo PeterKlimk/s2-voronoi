@@ -3,19 +3,19 @@ use crate::cube_grid::{
     DirectedNeighborStream, NeighborKey,
 };
 
-/// Combine the best known dot in an exact batch remainder with the bound for
+/// Combine the smallest known distance in an exact batch remainder with the bound for
 /// everything after that batch. Neither set is allowed to disappear from the
 /// termination certificate, regardless of how the batch was produced.
 // This sits inside the per-generator frontier loop; outlining it was visible
 // in retired-instruction and branch counters.
 #[inline(always)]
 pub(super) fn complete_exact_bound(batch_remainder_bound: f32, unseen_bound: f32) -> f32 {
-    batch_remainder_bound.max(unseen_bound)
+    batch_remainder_bound.min(unseen_bound)
 }
 
 #[inline(always)]
 fn exact_frontier_bound(batch: DirectedNeighborBatch) -> f32 {
-    complete_exact_bound(batch.first_dot, batch.unseen_bound)
+    complete_exact_bound(batch.first_dist_sq, batch.unseen_bound)
 }
 
 #[inline(always)]
@@ -77,8 +77,10 @@ pub(super) fn maybe_terminate_or_advance_frontier<'a, 'm, 'p, 'g>(
             }
             false
         }
-        DirectedNeighborFrontier::UnknownButBounded { dot_upper_bound } => {
-            if builder.can_terminate(dot_upper_bound) {
+        DirectedNeighborFrontier::UnknownButBounded {
+            dist_sq_lower_bound,
+        } => {
+            if builder.can_terminate(dist_sq_lower_bound) {
                 #[cfg(test)]
                 counters
                     .record_termination_checkpoint(super::TerminationCheckpoint::PackedPostBatch);
@@ -104,24 +106,24 @@ mod tests {
             DirectedNeighborBatchSource::PackedChunk0,
             DirectedNeighborBatchSource::PackedTail,
         ] {
-            for (first_dot, unseen_bound) in [(0.25, 0.75), (0.75, 0.75), (0.75, 0.25)] {
+            for (first_dist_sq, unseen_bound) in [(0.25, 0.75), (0.75, 0.75), (0.75, 0.25)] {
                 let batch = DirectedNeighborBatch {
                     n: 2,
-                    first_dot,
+                    first_dist_sq,
                     unseen_bound,
                     source,
                 };
 
-                assert_eq!(exact_frontier_bound(batch), first_dot.max(unseen_bound));
+                assert_eq!(exact_frontier_bound(batch), first_dist_sq.min(unseen_bound));
             }
         }
 
         // The same composition is used after consuming a packed prefix, where
-        // the known remainder is represented by next_dot instead of first_dot.
-        for (next_dot, unseen_bound) in [(0.5, 0.75), (0.75, 0.75), (0.75, 0.5)] {
+        // the known remainder is represented by next_dist_sq instead of first_dist_sq.
+        for (next_dist_sq, unseen_bound) in [(0.5, 0.75), (0.75, 0.75), (0.75, 0.5)] {
             assert_eq!(
-                complete_exact_bound(next_dot, unseen_bound),
-                next_dot.max(unseen_bound)
+                complete_exact_bound(next_dist_sq, unseen_bound),
+                next_dist_sq.min(unseen_bound)
             );
         }
     }

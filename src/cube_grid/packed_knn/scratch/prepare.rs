@@ -1,4 +1,4 @@
-use super::helpers::{make_desc_key, outside_max_dot_xyz, security_planes_3x3_interior};
+use super::helpers::{make_dist_key, outside_min_dist_sq_xyz, security_planes_3x3_interior};
 use super::*;
 use crate::fp;
 use crate::policy::DENSE_BAND_RADIUS_INFLATION;
@@ -12,7 +12,7 @@ struct DirectedRangeSummary {
 
 #[cfg(target_feature = "avx2")]
 #[inline]
-fn append_masked_ring_keys(keys: &mut Vec<u64>, dots: [f32; 8], mut mask: u32, slot_base: usize) {
+fn append_masked_ring_keys(keys: &mut Vec<u64>, dists: [f32; 8], mut mask: u32, slot_base: usize) {
     debug_assert_ne!(mask, 0);
     let count = mask.count_ones() as usize;
     keys.reserve(count);
@@ -25,7 +25,7 @@ fn append_masked_ring_keys(keys: &mut Vec<u64>, dots: [f32; 8], mut mask: u32, s
         // `written` advances exactly once per set bit.
         unsafe {
             dst.add(written)
-                .write(make_desc_key(dots[lane], (slot_base + lane) as u32));
+                .write(make_dist_key(dists[lane], (slot_base + lane) as u32));
         }
         written += 1;
         mask &= mask - 1;
@@ -50,9 +50,11 @@ fn finish_interior_security(
     // bound used by boundary cells.
     if s_min > 0.0 && s_min.is_finite() {
         let s = (s_min - crate::tolerances::GRID_PLANE_PAD).clamp(0.0, 1.0);
-        (1.0 - s * s).max(0.0).sqrt()
+        // chord >= sine; the plane pad's 2e-6/s relative margin on `s * s`
+        // also absorbs the ranked distance's rounding and norm slack.
+        s * s
     } else {
-        outside_max_dot_xyz(qx, qy, qz, ring2, grid)
+        outside_min_dist_sq_xyz(qx, qy, qz, ring2, grid)
     }
 }
 
@@ -277,7 +279,7 @@ impl PackedKnnCellScratch {
                         .iter()
                         .zip(qy_src.iter())
                         .zip(qz_src.iter())
-                        .map(|((&x, &y), &z)| outside_max_dot_xyz(x, y, z, ring2, grid)),
+                        .map(|((&x, &y), &z)| outside_min_dist_sq_xyz(x, y, z, ring2, grid)),
                 );
             }
         }
@@ -312,12 +314,12 @@ impl PackedKnnCellScratch {
         // uses only the security bound and candidate counts, so the center
         // pass can split hi/tail directly and no demotion pass is needed).
         //
-        // We tighten the hi threshold above the security floor based on
+        // We tighten the hi threshold below the security distance based on
         // counts: treat the eligible neighborhood size as
-        // `ring_candidates + (num_queries - qi - 1)` (directed center cell),
-        // and pick a dot threshold t in [security, 1] that targets
-        // ~PACKED_HI_BUDGET candidates above t under a simple "uniform on
-        // [security, 1]" model. Anything safe at/below t goes to the tail.
+        // `ring_candidates + (num_queries - qi - 1)` (directed center cell).
+        // Squared chord is proportional to cap area, so under locally uniform
+        // density scaling `security` by `budget / n` targets ~PACKED_HI_BUDGET
+        // candidates. Anything safe at/beyond the threshold goes to the tail.
         for qi in 0..num_queries {
             let security = self.security_thresholds[qi];
             let center_eligible = num_queries.saturating_sub(qi + 1);
@@ -331,11 +333,10 @@ impl PackedKnnCellScratch {
                     crate::policy::PACKED_HI_BUDGET
                 };
                 let ratio = ((hi_budget as f32) / (n_total as f32)).min(1.0);
-                let t = 1.0 - (1.0 - security) * ratio;
-                t.clamp(security, 1.0)
+                security * ratio
             };
             self.thresholds[qi] = t_count;
-            self.tail_possible[qi] = t_count > security;
+            self.tail_possible[qi] = t_count < security;
         }
 
         // === Center cell pass (directed triangular).
@@ -375,17 +376,17 @@ impl PackedKnnCellScratch {
                 self.center_bound.resize(num_queries, 0.0);
                 self.band_mode.resize(num_queries, false);
                 // Gather a band a hair wider than `r_claim` to absorb f32 error,
-                // then keep points with `dot > band_bound = 1 - r_claim²/2`.
+                // then keep points with `dist_sq < band_bound = r_claim²`.
                 // By the band's superset property every center point within
-                // chord `r_claim` (hence `dot > band_bound`) is in the band, so
+                // chord `r_claim` (hence `dist_sq < band_bound`) is in the band, so
                 // the coverage is complete down to `band_bound`; the shell
                 // takeover backstops anything below it (rare for a dense cell,
                 // where the cell closes within the band).
                 let r_gather = r_claim * (1.0 + DENSE_BAND_RADIUS_INFLATION);
-                let band_bound = (1.0 - 0.5 * r_claim * r_claim).clamp(-1.0, 1.0);
+                let band_bound = r_claim * r_claim;
                 for qi in 0..num_queries {
                     let security = security_thresholds[qi];
-                    if band_bound <= security {
+                    if band_bound >= security {
                         // Band would cover the whole security region (no win)
                         // and would wrongly claim less coverage than the full
                         // scan; fall back to a directed full scan for this
@@ -393,7 +394,7 @@ impl PackedKnnCellScratch {
                         // and thresholds stay at their defaults (security/hi).
                         let hi = self.thresholds[qi];
                         for pos in (qi + 1)..center_len {
-                            let dot = fp::dot3_f32(
+                            let dist_sq = fp::dist_sq3_f32(
                                 xs[pos],
                                 ys[pos],
                                 zs[pos],
@@ -401,12 +402,12 @@ impl PackedKnnCellScratch {
                                 query_y[qi],
                                 query_z[qi],
                             );
-                            if dot <= security {
+                            if dist_sq >= security {
                                 continue;
                             }
                             let slot = (center_soa_start + pos) as u32;
-                            if dot > hi {
-                                chunk0_keys[qi].push(make_desc_key(dot, slot));
+                            if dist_sq < hi {
+                                chunk0_keys[qi].push(make_dist_key(dist_sq, slot));
                             } else {
                                 self.center_tail_counts[qi] += 1;
                             }
@@ -443,7 +444,7 @@ impl PackedKnnCellScratch {
                         if pos <= qi {
                             continue;
                         }
-                        let dot = fp::dot3_f32(
+                        let dist_sq = fp::dist_sq3_f32(
                             xs[pos],
                             ys[pos],
                             zs[pos],
@@ -451,10 +452,10 @@ impl PackedKnnCellScratch {
                             query_y[qi],
                             query_z[qi],
                         );
-                        if dot <= band_bound {
+                        if dist_sq >= band_bound {
                             continue;
                         }
-                        chunk0_keys[qi].push(make_desc_key(dot, slot));
+                        chunk0_keys[qi].push(make_dist_key(dist_sq, slot));
                     }
                 }
             }
@@ -492,8 +493,8 @@ impl PackedKnnCellScratch {
                         )
                         .enumerate()
                     {
-                        let dots = candidates.dots(qx, qy, qz);
-                        let mut mask_bits = dots.mask_gt(security);
+                        let dists = candidates.dist_sqs(qx, qy, qz);
+                        let mut mask_bits = dists.mask_lt(security);
                         if mask_bits == 0 {
                             continue;
                         }
@@ -512,15 +513,15 @@ impl PackedKnnCellScratch {
                         // Split into hi (above the tightened threshold -> chunk0)
                         // and the [security, t] band (-> tail) during extraction,
                         // avoiding a second demotion pass.
-                        let hi_bits = dots.mask_gt(hi_threshold) & mask_bits;
+                        let hi_bits = dists.mask_lt(hi_threshold) & mask_bits;
                         let band_bits = mask_bits & !hi_bits;
                         if hi_bits != 0 {
                             let mut hi = hi_bits;
-                            let dots_arr = dots.to_array();
+                            let dists_arr = dists.to_array();
                             while hi != 0 {
                                 let lane = hi.trailing_zeros() as usize;
                                 let slot = (center_soa_start + i + lane) as u32;
-                                keys.push(make_desc_key(dots_arr[lane], slot));
+                                keys.push(make_dist_key(dists_arr[lane], slot));
                                 hi &= hi - 1;
                             }
                         }
@@ -561,8 +562,8 @@ impl PackedKnnCellScratch {
                         )
                         .enumerate()
                     {
-                        let dots = candidates.dots(qx, qy, qz);
-                        let mut mask_bits = dots.mask_gt(security) & valid_bits;
+                        let dists = candidates.dist_sqs(qx, qy, qz);
+                        let mut mask_bits = dists.mask_lt(security) & valid_bits;
                         if mask_bits == 0 {
                             continue;
                         }
@@ -578,15 +579,15 @@ impl PackedKnnCellScratch {
                             }
                         }
 
-                        let hi_bits = dots.mask_gt(hi_threshold) & mask_bits;
+                        let hi_bits = dists.mask_lt(hi_threshold) & mask_bits;
                         let band_bits = mask_bits & !hi_bits;
                         if hi_bits != 0 {
                             let mut hi = hi_bits;
-                            let dots_arr = dots.to_array();
+                            let dists_arr = dists.to_array();
                             while hi != 0 {
                                 let lane = hi.trailing_zeros() as usize;
                                 let slot = (center_soa_start + i + lane) as u32;
-                                keys.push(make_desc_key(dots_arr[lane], slot));
+                                keys.push(make_dist_key(dists_arr[lane], slot));
                                 hi &= hi - 1;
                             }
                         }
@@ -635,39 +636,39 @@ impl PackedKnnCellScratch {
                     .zip(thresholds)
                     .zip(chunk0_keys.iter_mut())
                 {
-                    let (dots_a, dots_b) = candidates_a.dots_pair(&candidates_b, qx, qy, qz);
-                    let mask_a = dots_a.mask_gt(threshold);
-                    let mask_b = dots_b.mask_gt(threshold);
+                    let (dists_a, dists_b) = candidates_a.dist_sqs_pair(&candidates_b, qx, qy, qz);
+                    let mask_a = dists_a.mask_lt(threshold);
+                    let mask_b = dists_b.mask_lt(threshold);
                     if mask_a | mask_b == 0 {
                         continue;
                     }
 
                     if mask_a != 0 {
-                        let dots_arr = dots_a.to_array();
+                        let dists_arr = dists_a.to_array();
                         #[cfg(target_feature = "avx2")]
-                        append_masked_ring_keys(keys, dots_arr, mask_a, soa_start + i);
+                        append_masked_ring_keys(keys, dists_arr, mask_a, soa_start + i);
                         #[cfg(not(target_feature = "avx2"))]
                         {
                             let mut mask_a = mask_a;
                             while mask_a != 0 {
                                 let lane = mask_a.trailing_zeros() as usize;
                                 let slot = (soa_start + i + lane) as u32;
-                                keys.push(make_desc_key(dots_arr[lane], slot));
+                                keys.push(make_dist_key(dists_arr[lane], slot));
                                 mask_a &= mask_a - 1;
                             }
                         }
                     }
                     if mask_b != 0 {
-                        let dots_arr = dots_b.to_array();
+                        let dists_arr = dists_b.to_array();
                         #[cfg(target_feature = "avx2")]
-                        append_masked_ring_keys(keys, dots_arr, mask_b, soa_start + i + 8);
+                        append_masked_ring_keys(keys, dists_arr, mask_b, soa_start + i + 8);
                         #[cfg(not(target_feature = "avx2"))]
                         {
                             let mut mask_b = mask_b;
                             while mask_b != 0 {
                                 let lane = mask_b.trailing_zeros() as usize;
                                 let slot = (soa_start + i + 8 + lane) as u32;
-                                keys.push(make_desc_key(dots_arr[lane], slot));
+                                keys.push(make_dist_key(dists_arr[lane], slot));
                                 mask_b &= mask_b - 1;
                             }
                         }
@@ -693,22 +694,22 @@ impl PackedKnnCellScratch {
                     .zip(thresholds)
                     .zip(chunk0_keys.iter_mut())
                 {
-                    let dots = candidates.dots(qx, qy, qz);
-                    let mask_bits = dots.mask_gt(threshold);
+                    let dists = candidates.dist_sqs(qx, qy, qz);
+                    let mask_bits = dists.mask_lt(threshold);
                     if mask_bits == 0 {
                         continue;
                     }
 
-                    let dots_arr = dots.to_array();
+                    let dists_arr = dists.to_array();
                     #[cfg(target_feature = "avx2")]
-                    append_masked_ring_keys(keys, dots_arr, mask_bits, soa_start + i);
+                    append_masked_ring_keys(keys, dists_arr, mask_bits, soa_start + i);
                     #[cfg(not(target_feature = "avx2"))]
                     {
                         let mut mask_bits = mask_bits;
                         while mask_bits != 0 {
                             let lane = mask_bits.trailing_zeros() as usize;
                             let slot = (soa_start + i + lane) as u32;
-                            keys.push(make_desc_key(dots_arr[lane], slot));
+                            keys.push(make_dist_key(dists_arr[lane], slot));
                             mask_bits &= mask_bits - 1;
                         }
                     }
@@ -754,22 +755,22 @@ impl PackedKnnCellScratch {
                     .zip(thresholds)
                     .zip(chunk0_keys.iter_mut())
                 {
-                    let dots = candidates.dots(qx, qy, qz);
-                    let mask_bits = dots.mask_gt(threshold) & valid_bits;
+                    let dists = candidates.dist_sqs(qx, qy, qz);
+                    let mask_bits = dists.mask_lt(threshold) & valid_bits;
                     if mask_bits == 0 {
                         continue;
                     }
 
-                    let dots_arr = dots.to_array();
+                    let dists_arr = dists.to_array();
                     #[cfg(target_feature = "avx2")]
-                    append_masked_ring_keys(keys, dots_arr, mask_bits, slot_base);
+                    append_masked_ring_keys(keys, dists_arr, mask_bits, slot_base);
                     #[cfg(not(target_feature = "avx2"))]
                     {
                         let mut mask_bits = mask_bits;
                         while mask_bits != 0 {
                             let lane = mask_bits.trailing_zeros() as usize;
                             let slot = (slot_base + lane) as u32;
-                            keys.push(make_desc_key(dots_arr[lane], slot));
+                            keys.push(make_dist_key(dists_arr[lane], slot));
                             mask_bits &= mask_bits - 1;
                         }
                     }

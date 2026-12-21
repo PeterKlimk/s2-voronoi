@@ -90,7 +90,7 @@ fn direct_cell_cap_contains_coarse_and_rotated_face_corners() {
 }
 
 #[test]
-fn near_antipodal_shell_cap_bounds_raw_dot() {
+fn near_antipodal_shell_cap_bounds_raw_distance() {
     let res = 5usize;
     let grid = CubeMapGrid::new(&[], res);
     let cell = grid.point_to_cell(Vec3::X);
@@ -111,13 +111,11 @@ fn near_antipodal_shell_cap_bounds_raw_dot() {
         "fixture must hit the rounded antipodal endpoint"
     );
 
-    let min_dist_sq = grid.cell_min_dist_sq(query.as_dvec3().normalize(), cell);
-    let exported =
-        (1.0 - 0.5 * min_dist_sq).clamp(-1.0, 1.0) + crate::tolerances::GRID_DOT_BOUND_PAD;
-    let actual = crate::fp::dot3_f32(query.x, query.y, query.z, point.x, point.y, point.z);
+    let exported = grid.cell_min_dist_sq(query.as_dvec3().normalize(), cell);
+    let actual = crate::fp::dist_sq3_f32(query.x, query.y, query.z, point.x, point.y, point.z);
     assert!(
-        actual <= exported,
-        "near-antipodal cell cap underestimates raw dot: actual={actual:?}, \
+        actual >= exported,
+        "near-antipodal cell cap overestimates raw distance: actual={actual:?}, \
          exported={exported:?}, gap={:?}",
         actual - exported
     );
