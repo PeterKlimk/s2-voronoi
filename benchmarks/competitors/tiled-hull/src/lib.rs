@@ -20,7 +20,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 const LEAF: usize = 16;
 const FAN: usize = 8;
-const TILE_SITES: usize = 10_000;
+const TILE_SITES: usize = 15_000;
+/// Mid-sized inputs use up to 16 smaller tiles so that they still spread out.
+const MIN_TILE_SITES: usize = 5_000;
 const MAX_TILES: usize = 256;
 /// Loaded margin around a leaf, in leaf radii.
 const MARGIN: f64 = 1.0;
@@ -417,32 +419,58 @@ fn build_tile(
         return Err("sites do not surround the origin".into());
     }
     anchors.sort_unstable();
-    for i in 0..own {
-        if anchors.binary_search(&i).is_err() && !h.insert(i, None) {
-            return Err(coincident());
+    // Every 64th site along the curve, then every 8th, then the rest. Plain
+    // curve order works at a ragged front, whose slivers are soon replaced.
+    for step in [64, 8, 1] {
+        for i in (0..own).step_by(step) {
+            let done = step < 64 && i % (8 * step) == 0;
+            if !done && anchors.binary_search(&i).is_err() && !h.insert(i, None) {
+                return Err(coincident());
+            }
         }
     }
 
     let mut searched = 0;
     if starts.len() > 2 {
         let leaves = (base / LEAF, end.div_ceil(LEAF));
-        let (mut st, mut load) = (Vec::new(), Vec::new());
+        let (mut st, mut found) = (Vec::new(), Vec::new());
+        // Foreign leaves, each with a bit per site inside some margin.
+        let mut load: Vec<(u32, u16)> = Vec::new();
         let margin: Vec<f64> = (leaves.0..leaves.1)
             .map(|l| {
                 let a = ix.levels[0][l];
                 let m = MARGIN * a.r;
-                if ix.near(a, m, leaves, &mut st, &mut load) {
-                    m * m
-                } else {
-                    -1.0
+                found.clear();
+                if !ix.near(a, m, leaves, &mut st, &mut found) {
+                    return -1.0;
                 }
+                let reach = (a.r + m) * (1.0 + 1e-12);
+                for &f in &found {
+                    let s = f as usize * LEAF;
+                    let sites = &ix.pos[s..(s + LEAF).min(ix.pos.len())];
+                    let bits = sites.iter().enumerate().fold(0, |bits, (k, &q)| {
+                        let d = sub(q, a.c);
+                        bits | ((dot(d, d) <= reach * reach) as u16) << k
+                    });
+                    if bits != 0 {
+                        load.push((f, bits));
+                    }
+                }
+                m * m
             })
             .collect();
         load.sort_unstable();
-        load.dedup();
-        for &l in &load {
-            let s = l as usize * LEAF;
-            for g in s..(s + LEAF).min(ix.pos.len()) {
+        load.dedup_by(|x, kept| {
+            let same = x.0 == kept.0;
+            if same {
+                kept.1 |= x.1;
+            }
+            same
+        });
+        for &(l, mut bits) in &load {
+            while bits != 0 {
+                let g = l as usize * LEAF + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
                 if ix.anchors.binary_search(&(g as u32)).is_err() {
                     let i = push(h, g);
                     if !h.insert(i, None) {
@@ -552,10 +580,13 @@ pub fn compute(points: &[[f32; 3]]) -> Result<Diagram, String> {
         return Err("too few sites".into());
     }
     let ix = Index::new(points)?;
-    let count = if n < 2 * TILE_SITES {
+    // Independent of the thread count, and therefore so is the output order.
+    let count = if n < TILE_SITES {
         1
     } else {
-        (n / TILE_SITES).clamp(8, MAX_TILES)
+        (n / TILE_SITES)
+            .max((n / MIN_TILE_SITES).min(16))
+            .min(MAX_TILES)
     };
     let leaves = n.div_ceil(LEAF);
     let starts: Vec<usize> = (0..=count)

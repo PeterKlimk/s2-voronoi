@@ -293,6 +293,26 @@ Delaunay. The libraries stop at a triangulation, while tiled-hull and
 voronoi-mesh times include the finished Voronoi cells. `total_ms` is dominated
 by each adapter's serial traversal and is not compared.
 
+### Follow-up tuning
+
+The tables above predate two changes first found on the planar port
+(`../planar`): each tile loads only the foreign sites inside its margins rather
+than whole 16-site leaves, and inserts its own sites coarse to fine. Tiles grew
+from 10,000 to 15,000 sites. Before and after, alternating fresh processes,
+median `construct_ms` over 3 (one thread) or 11 (16 threads) rounds:
+
+| Input | 1 thread | 16 threads |
+|---|---:|---:|
+| fib 1M | 418 → 359 | 55 → 50 |
+| uniform 1M | 456 → 393 | 59 → 55 |
+| clustered 1M | 518 → 454 | 65 → 59 |
+| mega 1M | 494 → 435 | 63 → 58 |
+| fib 4M | - | 183 → 169 |
+| uniform 4M | 1,980 → 1,673 | 200 → 183 |
+
+The topology is unchanged on all 19 inputs compared, and the exact audit is
+clean on those and on uniform 10M. The other backends were not rerun.
+
 ## August 2026 native Linux result
 
 A seven-round rotated campaign on the 16-core Ryzen host compared the current
