@@ -1,4 +1,4 @@
-use bench_tiled_hull::{compute, verify::audit};
+use bench_tiled_hull::{compute, verify::audit, Diagram, Workspace};
 use std::{hint::black_box, time::Instant};
 
 fn mix(hash: u64, value: u64) -> u64 {
@@ -12,7 +12,7 @@ fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let input = args
         .first()
-        .ok_or("usage: INPUT.f32 [--repeat N] [--verify] [--compare-crate]")?;
+        .ok_or("usage: INPUT.f32 [--repeat N] [--reuse] [--verify] [--compare-crate]")?;
     let flag = |f: &str| args.iter().position(|a| a == f);
     let repeat: usize = match flag("--repeat") {
         Some(i) => args
@@ -28,9 +28,18 @@ fn main() -> Result<(), String> {
             std::array::from_fn(|i| f32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap()))
         })
         .collect();
+    let reuse = flag("--reuse").is_some();
+    let (mut space, mut d) = (Workspace::default(), Diagram::default());
     for iteration in 1..=repeat {
+        if !reuse {
+            d = Diagram::default();
+        }
         let start = Instant::now();
-        let d = compute(&sites)?;
+        if reuse {
+            space.compute_into(&sites, &mut d)?;
+        } else {
+            d = compute(&sites)?;
+        }
         let construct = start.elapsed().as_secs_f64() * 1e3;
         let start = Instant::now();
         let mut checksum = 0x082e_fa98_ec4e_6c89_u64;

@@ -321,6 +321,35 @@ counts. Topology is unchanged by either round on all 19 inputs compared, and the
 exact audit is clean on those and on uniform 10M. Other programs were running
 during round two, and the other backends were not rerun.
 
+### Reused storage
+
+Round three adds `Workspace::compute_into` (`--reuse`), which keeps the index,
+the worker storage and the output buffers between calls. It also merges the
+preparation passes, uses the cell table as the sort's key buffer, rounds the
+number of tiles to a multiple of 16, and finds the anchor sites with a tighter
+bound (1.5 ms serial before). Medians in ms of alternating processes, 15 rounds
+on 16 threads and 3 on one. "Repeated" is the median of calls two to four in a
+process: fresh storage each time before, a reused workspace after.
+
+| Input | Threads | One-shot before | after | Repeated before | after |
+|---|---:|---:|---:|---:|---:|
+| fib 1M | 16 | 47.7 | **41.0** | 36.4 | **28.0** |
+| uniform 1M | 16 | 45.1 | **42.2** | 38.2 | **29.3** |
+| clustered 1M | 16 | 48.6 | **47.6** | 43.5 | **39.9** |
+| mega 1M | 16 | 50.9 | **46.3** | 42.2 | **33.6** |
+| fib 4M | 16 | 138.5 | **132.3** | 127.3 | **104.1** |
+| uniform 4M | 16 | 150.5 | **145.8** | 139.5 | **120.3** |
+| uniform 100k | 16 | 11.2 | **9.1** | 7.9 | **6.6** |
+| fib 1M | 1 | 285.0 | **278.5** | 272.6 | **236.2** |
+| uniform 1M | 1 | 356.7 | **322.9** | 318.1 | **285.6** |
+
+Other programs were running, so compare within a row rather than with the table
+above. Topology is unchanged and the exact audit clean on 17 inputs. glibc maps
+each large block separately until the process has freed one; without the untouched
+allocation at the start of `compute`, one-shot calls came out about 5 ms slower
+than before. Building for AVX2 gained about 5% on one thread and nothing on 16,
+and 32 hardware threads were slower than 16; neither is used.
+
 ## August 2026 native Linux result
 
 A seven-round rotated campaign on the 16-core Ryzen host compared the current

@@ -1,4 +1,4 @@
-use bench_tiled_hull::{compute, verify::audit, Diagram};
+use bench_tiled_hull::{compute, verify::audit, Diagram, Workspace};
 
 fn unit(p: [f64; 3]) -> [f32; 3] {
     let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
@@ -97,6 +97,25 @@ fn output_does_not_depend_on_thread_count() {
     assert_eq!(a.vertices, b.vertices);
     assert_eq!(a.cells, b.cells);
     assert_eq!(a.indices, b.indices);
+}
+
+/// Sizes go up and down, with failures in between.
+#[test]
+fn reused_storage_gives_the_same_diagram() {
+    let (mut space, mut d) = (Workspace::default(), Diagram::default());
+    for n in [60_000, 500, 150_000, 24, 20_000] {
+        let sites = random(n, n as u64);
+        let fresh = compute(&sites).unwrap();
+        space.compute_into(&sites, &mut d).unwrap();
+        assert_eq!(d.vertices, fresh.vertices);
+        assert_eq!(d.cells, fresh.cells);
+        assert_eq!(d.indices, fresh.indices);
+        let mut bad = random(50_000, 1);
+        bad[49_999] = bad[0];
+        assert!(space.compute_into(&bad, &mut d).is_err());
+        bad[7][0] = f32::NAN;
+        assert!(space.compute_into(&bad, &mut d).is_err());
+    }
 }
 
 #[test]
