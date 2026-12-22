@@ -350,6 +350,42 @@ allocation at the start of `compute`, one-shot calls came out about 5 ms slower
 than before. Building for AVX2 gained about 5% on one thread and nothing on 16,
 and 32 hardware threads were slower than 16; neither is used.
 
+### Moving sites
+
+`update::Moving` carries a diagram from one set of positions to the next. It
+checks that every facet still faces outward, that one direction lies in exactly
+one facet, and that no facet sees the site across any of its edges, exactly.
+That proves the old triangulation is still Delaunay. Failing edges are flipped;
+any other failure, or a bad edge for more than a quarter of the sites, means a
+rebuild. The retired temporal experiments (PERF-004) lacked such a proof.
+
+`lloyd INPUT.f32 STEPS [--verify] [--rebuild]` runs Lloyd relaxation, timing the
+diagram only. Medians in ms, 30 steps, each method in its own processes (5 to 1
+rounds), rebuilding into reused storage:
+
+| Input | Threads | Steps 1 / 2 / 3 | Step 10 | Steps 21-30 | Rebuild | All 30 steps |
+|---|---:|---:|---:|---:|---:|---:|
+| uniform 1M | 16 | 46.7 / 25.6 / 18.7 | 11.5 | **8.6** | 27.2 | 383 vs 821 |
+| fib 1M | 16 | 17.9 / 7.2 / 7.4 | 7.8 | **8.2** | 28.0 | 251 vs 838 |
+| clustered 1M | 16 | 74.4 / 63.1 / 34.3 | 20.3 | **14.9** | 43.5 | 636 vs 1,309 |
+| mega 1M | 16 | 53.8 / 46.6 / 28.5 | 13.1 | **9.7** | 32.7 | 451 vs 992 |
+| uniform 4M | 16 | 243.7 / 237.9 / 155.1 | 58.5 | **44.1** | 125.1 | 2,088 vs 3,617 |
+| uniform 100k | 16 | 9.4 / 3.5 / 2.8 | 1.9 | **1.9** | 4.8 | 70 vs 150 |
+| uniform 1M | 1 | 322.6 / 138.0 / 97.6 | 81.6 | **63.6** | 253.1 | 2,490 vs 9,425 |
+| fib 1M | 1 | 194.2 / 89.0 / 101.0 | 91.3 | **78.0** | 275.2 | 2,800 vs 8,422 |
+
+The first step from random sites moves them a quarter of a spacing and turns
+some facets over, so it pays for a failed check and a rebuild. Later steps turned
+none over on uniform 1M, and change 10% of facets at step two and 0.15% by step
+60. Independent random motion is harder: on uniform 1M even 0.001 spacings turned
+4 facets over in one of two steps, which forces a rebuild.
+
+All 40 steps audit clean on six inputs. They match a fresh diagram's topology on
+five; the sixth, a grid, has exactly cocircular sites, which a repair may resolve
+differently. Facets are now numbered as the cell loops reach them. That costs
+builds 1-4% in user cycles but cut the edges flipped serially at step two of
+uniform 1M from 23,872 to 3,316. Other programs were running throughout.
+
 ## August 2026 native Linux result
 
 A seven-round rotated campaign on the 16-core Ryzen host compared the current

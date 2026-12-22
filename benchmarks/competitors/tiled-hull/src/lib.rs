@@ -10,6 +10,7 @@
 //!    facets match by key with no repair stage.
 pub mod geom;
 mod hull;
+pub mod update;
 pub mod verify;
 
 use geom::*;
@@ -378,6 +379,8 @@ const FOREIGN: u32 = 1 << 31;
 #[derive(Default)]
 struct Tile {
     vertices: Vec<[f32; 3]>,
+    /// Global ids of the corners of each vertex's facet, if wanted.
+    corners: Vec<[u32; 3]>,
     loops: Vec<u32>,
     lens: Vec<u32>,
     /// Facets owned by other tiles, by key and smallest global id.
@@ -410,6 +413,7 @@ fn build_tile(
     ix: &Index,
     starts: &[usize],
     b: usize,
+    want_corners: bool,
     scratch: &mut Scratch,
     tile: &mut Tile,
 ) -> Result<Summary, String> {
@@ -588,6 +592,7 @@ fn build_tile(
         ..Summary::default()
     };
     tile.vertices.clear();
+    tile.corners.clear();
     tile.loops.clear();
     tile.lens.clear();
     tile.foreign.clear();
@@ -599,39 +604,48 @@ fn build_tile(
     start.clear();
     start.resize(own, u32::MAX);
     for (i, t) in h.tri.iter().enumerate() {
-        let mut k = 0;
+        let mut touched = false;
         for e in 0..3 {
             if mine(t.v[e]) {
                 start[t.v[e] as usize] = (4 * i + e) as u32;
-                k += 1;
+                touched = true;
             }
         }
-        if k == 0 {
-            continue;
-        }
-        if t.d <= 0.0 {
+        if touched && t.d <= 0.0 {
             return Err("sites do not surround the origin".into());
         }
-        let next = tile.vertices.len() as u32;
-        if k < 3 {
-            let (id, min) = key(h, t);
-            if (min as usize) < base {
-                slot[i] = FOREIGN | tile.foreign.len() as u32;
-                tile.foreign.push((id, min));
-                continue;
-            }
-            summary.shared.insert(id, next);
-        }
-        slot[i] = next;
-        let s = 1.0 / dot(t.n, t.n).sqrt();
-        tile.vertices.push(t.n.map(|x| (x * s) as f32));
     }
+    // Number facets as the loops first reach them, so that neighbours end up
+    // close together in the output.
     for &h0 in start.iter() {
         let first = tile.loops.len();
         let mut e = h0;
         loop {
-            tile.loops.push(slot[(e >> 2) as usize]);
-            e = h.tri[(e >> 2) as usize].a[((e & 3) as usize + 2) % 3];
+            let i = (e >> 2) as usize;
+            let t = &h.tri[i];
+            if slot[i] == u32::MAX {
+                slot[i] = tile.vertices.len() as u32;
+                let mut owned = true;
+                if !t.v.iter().all(|&v| mine(v)) {
+                    let (id, min) = key(h, t);
+                    owned = min as usize >= base;
+                    if owned {
+                        summary.shared.insert(id, slot[i]);
+                    } else {
+                        slot[i] = FOREIGN | tile.foreign.len() as u32;
+                        tile.foreign.push((id, min));
+                    }
+                }
+                if owned {
+                    let s = 1.0 / dot(t.n, t.n).sqrt();
+                    tile.vertices.push(t.n.map(|x| (x * s) as f32));
+                    if want_corners {
+                        tile.corners.push(t.v.map(|v| h.gid[v as usize]));
+                    }
+                }
+            }
+            tile.loops.push(slot[i]);
+            e = t.a[((e & 3) as usize + 2) % 3];
             if e == h0 {
                 break;
             }
@@ -647,6 +661,7 @@ struct Output<'a> {
     starts: &'a [usize],
     site: &'a [u64],
     vertices: Out<[f32; 3]>,
+    corners: Option<Out<[u32; 3]>>,
     indices: Out<u32>,
     cells: Out<(u32, u32)>,
     /// Exact final counts of vertices and indices.
@@ -712,6 +727,11 @@ impl Output<'_> {
         for (j, &v) in t.vertices.iter().enumerate() {
             unsafe { self.vertices.put(first.0 + j, v) };
         }
+        if let Some(corners) = &self.corners {
+            for (j, &v) in t.corners.iter().enumerate() {
+                unsafe { corners.put(first.0 + j, v) };
+            }
+        }
         for (j, &x) in t.loops.iter().enumerate() {
             let id = if x & FOREIGN != 0 {
                 foreign[(x & !FOREIGN) as usize]
@@ -751,11 +771,18 @@ impl Workspace {
     /// Like [`compute`], but reuse this workspace and the storage of `out`,
     /// whose contents are unspecified after an error.
     pub fn compute_into(&mut self, points: &[[f32; 3]], out: &mut Diagram) -> Result<(), String> {
-        run(self, points, out)
+        run(self, points, out, None)
     }
 }
 
-fn run(space: &mut Workspace, points: &[[f32; 3]], diagram: &mut Diagram) -> Result<(), String> {
+/// Compute `diagram`, and into `corners` the sites around each vertex, by
+/// their rank in `space.index` and counterclockwise.
+fn run(
+    space: &mut Workspace,
+    points: &[[f32; 3]],
+    diagram: &mut Diagram,
+    mut corners: Option<&mut Vec<[u32; 3]>>,
+) -> Result<(), String> {
     let n = points.len();
     if n < 4 {
         return Err("too few sites".into());
@@ -792,6 +819,11 @@ fn run(space: &mut Workspace, points: &[[f32; 3]], diagram: &mut Diagram) -> Res
         starts: &starts,
         site: &ix.site,
         vertices: Out(vertices.as_mut_ptr()),
+        corners: corners.as_deref_mut().map(|c| {
+            c.clear();
+            c.reserve_exact(nv);
+            Out(c.as_mut_ptr())
+        }),
         indices: Out(indices.as_mut_ptr()),
         cells: Out(cells.as_mut_ptr()),
         size: (nv, ni),
@@ -816,7 +848,14 @@ fn run(space: &mut Workspace, points: &[[f32; 3]], diagram: &mut Diagram) -> Res
                     return Ok::<(), String>(());
                 }
                 let mut tile = out.queue.lock().unwrap().spare.pop().unwrap_or_default();
-                let summary = build_tile(ix, &starts, b, &mut scratch, &mut tile)?;
+                let summary = build_tile(
+                    ix,
+                    &starts,
+                    b,
+                    out.corners.is_some(),
+                    &mut scratch,
+                    &mut tile,
+                )?;
                 out.finish(b, tile, summary)?;
             }
         })?;
@@ -833,6 +872,9 @@ fn run(space: &mut Workspace, points: &[[f32; 3]], diagram: &mut Diagram) -> Res
     unsafe {
         vertices.set_len(nv);
         indices.set_len(ni);
+        if let Some(c) = corners {
+            c.set_len(nv);
+        }
     }
     space.tiles = queue.spare;
     space.scratch = idle.into_inner().unwrap();
