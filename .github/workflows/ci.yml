@@ -6,72 +6,104 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    # Weekly scheduled run executes the multi-million-point fuzz contract
-    # sweeps that are #[ignore]d for runtime in normal CI.
+    # Weekly run of the sweeps that are #[ignore]d for runtime in normal CI.
     - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to a pull request replaces the run of the older one.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (stable)
+  lint:
+    name: Lint and docs
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --check
-      - name: Clippy (deny warnings)
-        run: cargo clippy --release --all-targets -- -D warnings
-      - name: Tests (default features)
-        run: cargo test --release
-      - name: Tests (dev profile, debug assertions)
-        # debug_asserts are only compiled in the dev profile; without this
-        # step they rot invisibly.
-        run: cargo test
-      - name: Tests (optimized + debug assertions)
-        # Release optimization can expose different control flow/codegen than
-        # dev while debug assertions exercise the internal geometry and index
-        # invariants. This profile has caught defects hidden by either ordinary
-        # release tests or unoptimized debug tests alone.
-        run: cargo test --profile checked
-      - name: Tests (serde + glam)
-        run: cargo test --release --features serde,glam
-      - name: Tests (no default features)
-        run: cargo test --release --no-default-features
-      - name: Check (timing feature)
-        run: cargo check --release --features tools,timing
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (all features)
+        # Also compiles the tools, timing and manual-probe targets.
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Doc build
-        run: cargo doc --no-deps --release
+        run: cargo doc --no-deps --features serde,glam
         env:
           RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            args: --release
+          # Debug assertions are only compiled in the next two. Optimization can
+          # expose different control flow than dev, and has caught defects that
+          # plain release and dev tests each missed.
+          - name: dev
+            args: ""
+          - name: optimized with debug assertions
+            args: --profile checked
+          - name: serde and glam
+            args: --release --features serde,glam
+          - name: no default features
+            args: --release --no-default-features
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - run: cargo test ${{ matrix.args }}
 
   msrv:
     name: MSRV (1.88)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@v2
-      - name: Check (default features)
-        run: cargo check --release
+      - name: Check (supported features)
+        # The internal tools have dependencies that need a newer compiler.
+        run: cargo check --features serde,glam
+      - name: Check (no default features)
+        run: cargo check --no-default-features
 
-  fuzz-contract:
-    name: Fuzz contract sweeps (scheduled)
+  sweeps:
+    name: Extended sweeps (scheduled)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Fuzz 2M/3M/4M (assert STRICT_VALID)
         run: cargo test --release --test adversarial fuzz -- --ignored --nocapture
       - name: Concentrated inputs
         run: cargo test --release --test concentrated -- --ignored
+      - name: Weld survival and small inputs
+        run: cargo test --release --test weld_cell_survival --test small_n_geometry -- --ignored
       - name: Coincidence margin probes (diagnostic)
         run: cargo test --release --features manual_probes --test coincidence_probes -- --ignored --nocapture
