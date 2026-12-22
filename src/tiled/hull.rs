@@ -19,6 +19,7 @@ impl Hull {
         self.p.clear();
         self.gid.clear();
         self.tri.clear();
+        self.fresh.clear();
         self.stack.clear();
         self.last = 0;
     }
@@ -38,6 +39,7 @@ impl Hull {
             t.set(v, [0; 3], x, &Spoke::new(x, y), &Spoke::new(x, z));
             self.tri.push(t);
         }
+        self.fresh.extend(0..4);
         for i in 0..12 {
             for j in 0..12 {
                 let (s, t) = (self.tri[i / 3].v, self.tri[j / 3].v);
@@ -57,12 +59,18 @@ impl Hull {
         self.tri[t as usize].sees(&self.p, &self.gid, &self.p[i], self.gid[i])
     }
 
-    /// Walk toward the facet pierced by the ray through point `i`. Inexact
-    /// steering is harmless: visibility is exact and a scan backs it up.
+    /// A facet that sees point `i`, if any does.
     #[inline]
     fn locate(&self, i: usize) -> Option<u32> {
+        self.walk(self.last, i).or_else(|| self.search(i))
+    }
+
+    /// Walk toward the facet pierced by the ray through point `i`. Inexact
+    /// steering is harmless: visibility is exact and a search backs it up.
+    #[inline]
+    fn walk(&self, start: u32, i: usize) -> Option<u32> {
         let (q, g) = (self.p[i], self.gid[i]);
-        let (mut t, mut from) = (self.last, 3u32);
+        let (mut t, mut from) = (start, 3u32);
         for _ in 0..4096 {
             // SAFETY: links and vertices always refer to existing entries.
             let tri = unsafe { at(&self.tri, t) };
@@ -86,10 +94,27 @@ impl Hull {
             let h = tri.a[next as usize];
             (t, from) = (h >> 2, h & 3);
         }
-        self.scan(i)
+        None
     }
 
+    /// Facets whose plane passes through the origin give a walk no direction.
+    /// Sites on a great circle have such facets between them if one side of it
+    /// is empty. The last point then also has facets on the other side, so
+    /// start again from the one farthest from the origin.
     #[cold]
+    #[inline(never)]
+    fn search(&self, i: usize) -> Option<u32> {
+        let height = |&t: &u32| {
+            let t = &self.tri[t as usize];
+            t.d / dot(t.n, t.n).sqrt()
+        };
+        let far = |x: &&u32, y: &&u32| height(x).total_cmp(&height(y));
+        let start = self.fresh.iter().max_by(far);
+        start
+            .and_then(|&t| self.walk(t, i))
+            .or_else(|| self.scan(i))
+    }
+
     fn scan(&self, i: usize) -> Option<u32> {
         (0..self.tri.len() as u32).find(|&t| self.visible(t, i))
     }
