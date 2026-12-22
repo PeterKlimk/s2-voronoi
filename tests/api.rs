@@ -9,8 +9,8 @@ use support::points::{
 use voronoi_mesh::{
     compute, compute_by, compute_simplified_with, compute_simplified_with_by, compute_with,
     compute_with_by, compute_with_report, compute_with_report_by, validation::validate,
-    CellKillingPolicy, CellSimplificationOptions, DegenerateMode, LocalRebuildMode, PreprocessMode,
-    VoronoiConfig, VoronoiError, VoronoiWorkspace,
+    CellKillingPolicy, CellSimplificationOptions, DegenerateMode, PreprocessMode, VoronoiConfig,
+    VoronoiError, VoronoiWorkspace,
 };
 
 #[test]
@@ -26,12 +26,10 @@ fn test_compute_basic() {
 fn config_builders_expose_selected_policies() {
     let config = VoronoiConfig::default()
         .with_preprocess_mode(PreprocessMode::Disabled)
-        .with_local_rebuild_mode(LocalRebuildMode::Disabled)
         .with_degenerate_mode(DegenerateMode::Strict)
         .with_cell_killing_policy(CellKillingPolicy::Error);
 
     assert_eq!(config.preprocess_mode(), PreprocessMode::Disabled);
-    assert_eq!(config.local_rebuild_mode(), LocalRebuildMode::Disabled);
     assert_eq!(config.degenerate_mode(), DegenerateMode::Strict);
     assert_eq!(config.cell_killing_policy(), CellKillingPolicy::Error);
 }
@@ -143,21 +141,6 @@ fn test_dense_duplicate_cluster_returns_controlled_error() {
         err.to_string().contains("pair budget"),
         "unexpected error: {err}"
     );
-}
-
-#[test]
-fn test_report_residual_helper_includes_low_incidence_vertices() {
-    let points = fibonacci_sphere_points(8, 0.0, 0);
-    let mut output = compute_with_report(&points, VoronoiConfig::default()).unwrap();
-    assert!(!output.report.has_output_residuals());
-
-    output.report.residual_unpaired_edges.clear();
-    output.report.validation.low_incidence_vertices = 1;
-    assert!(output.report.has_output_residuals());
-
-    output.report.validation.low_incidence_vertices = 0;
-    output.report.residual_reconciliation_pairs.push((0, 1));
-    assert!(output.report.has_output_residuals());
 }
 
 #[test]

@@ -37,7 +37,7 @@ ordinary library API unless also listed above.
 | Variables | Owner | Purpose |
 |---|---|---|
 | `VORONOI_MESH_CASE_DIST`, `VORONOI_MESH_CASE_N`, `VORONOI_MESH_CASE_SEED`, `VORONOI_MESH_CASE_PARAM` | `manual_probes` robustness and `tools` fidelity campaigns | Select one externally orchestrated distribution case. |
-| `VORONOI_MESH_FIDELITY_CELLS`, `VORONOI_MESH_FIDELITY_EDGE_SAMPLES`, `VORONOI_MESH_LOCAL_REBUILD_MODE` | `tools` fidelity campaign | Configure sampling and the campaign's explicit `VoronoiConfig`; the mode has no effect any more. |
+| `VORONOI_MESH_FIDELITY_CELLS`, `VORONOI_MESH_FIDELITY_EDGE_SAMPLES` | `tools` fidelity campaign | Configure the campaign's sampling. |
 | `VORONOI_MESH_BENCH_CAP_CENTER` | `bench_voronoi` | Choose the dense-cap placement for a benchmark distribution. |
 | `VORONOI_SMALL_N_MAX`, `VORONOI_SMALL_N_SEEDS` | ignored small-N campaign | Bound an extended deterministic geometry campaign. Historical names lack the `MESH` component; they remain manual inputs until probe reorganization. |
 

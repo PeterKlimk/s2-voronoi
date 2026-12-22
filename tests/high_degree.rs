@@ -117,10 +117,8 @@ fn hexagonal_pyramid_cocircular6() {
     assert_valid("hexagonal_pyramid", &cocircular_pyramid(6));
 }
 
-/// Manual scaling probe (`#[ignore]`): how the structured-grid reconcile load and
-/// validity behave as the grid refines (spacing shrinks → conditioning degrades).
-/// Documents where, if anywhere, a clean grid stops being handled by Tier-1 and
-/// starts leaving a residual. Run: `cargo test --release --test high_degree --
+/// Manual scaling probe (`#[ignore]`): vertex degrees and validity as the grid
+/// refines (spacing shrinks → conditioning degrades). Run: `cargo test --release --test high_degree --
 /// --ignored cubed_sphere_scaling_probe --nocapture`.
 #[test]
 #[ignore = "manual scaling characterization"]
@@ -129,13 +127,11 @@ fn cubed_sphere_scaling_probe() {
         let pts = cubed_sphere_points(6 * k * k, 0);
         let out = compute_with_report(&pts, VoronoiConfig::default())
             .unwrap_or_else(|e| panic!("k={k}: {e:?}"));
-        let post = out.report.residual_unpaired_edges.len();
         let v = out.report.validation;
         let [_, _, _, d3, d4] = v.degree_counts;
         eprintln!(
-            "k={k} n={}: defects={} residual_edges={post} valid={} deg[d3={d3} d4+={d4}]",
+            "k={k} n={}: valid={} deg[d3={d3} d4+={d4}]",
             pts.len(),
-            out.report.reconciliation_edge_pairs.len(),
             v.is_strictly_valid(),
         );
     }

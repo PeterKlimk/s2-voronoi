@@ -18,7 +18,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::io::{self, Write};
 use std::time::Instant;
-use voronoi_mesh::{LocalRebuildMode, PreprocessMode, VoronoiConfig, VoronoiWorkspace};
+use voronoi_mesh::{PreprocessMode, VoronoiConfig, VoronoiWorkspace};
 
 fn parse_count(s: &str) -> Result<usize, String> {
     let s = s.to_lowercase();
@@ -265,10 +265,6 @@ struct Args {
     #[arg(long)]
     no_preprocess: bool,
 
-    /// Disable local rebuilding for benchmarking raw fast-path behavior.
-    #[arg(long)]
-    no_local_rebuild: bool,
-
     /// Number of iterations to run (useful for profiling)
     #[arg(short = 'n', long, default_value_t = 1)]
     repeat: usize,
@@ -508,24 +504,18 @@ fn format_num(n: usize) -> String {
     }
 }
 
-fn validate_output(points: &[Vec3], preprocess: bool, local_rebuild: bool, dist: &str, seed: u64) {
+fn validate_output(points: &[Vec3], preprocess: bool, dist: &str, seed: u64) {
     println!("\nRunning strict validation and sampled quality checks...");
     let unit_points: Vec<[f32; 3]> = points.iter().map(|p| p.to_array()).collect();
 
     let t0 = Instant::now();
     let output = voronoi_mesh::compute_with_report(
         &unit_points,
-        VoronoiConfig::default()
-            .with_preprocess_mode(if preprocess {
-                PreprocessMode::Weld
-            } else {
-                PreprocessMode::Disabled
-            })
-            .with_local_rebuild_mode(if local_rebuild {
-                LocalRebuildMode::Hull3d
-            } else {
-                LocalRebuildMode::Disabled
-            }),
+        VoronoiConfig::default().with_preprocess_mode(if preprocess {
+            PreprocessMode::Weld
+        } else {
+            PreprocessMode::Disabled
+        }),
     )
     .expect("voronoi-mesh should succeed");
     let compute_time = t0.elapsed().as_secs_f64() * 1000.0;
@@ -552,12 +542,9 @@ fn validate_output(points: &[Vec3], preprocess: bool, local_rebuild: bool, dist:
         );
     }
     println!(
-        "FIDELITY_KV dist={dist} n={} seed={seed} valid={} pre_defects={} local_rebuild_attempted={} local_rebuild_accepted={} {}",
+        "FIDELITY_KV dist={dist} n={} seed={seed} valid={} {}",
         output.diagram.effective_cell_count(),
         report.is_strictly_valid(),
-        output.report.assembly_edge_mismatch_count,
-        output.report.local_rebuild.attempted(),
-        output.report.local_rebuild.accepted(),
         quality.fidelity_kv_fields(),
     );
     if report.degenerate_cells > 0 {
@@ -652,9 +639,6 @@ fn main() {
     if args.no_preprocess {
         println!("  preprocess = disabled (no point merging)");
     }
-    if args.no_local_rebuild {
-        println!("  local rebuild = disabled");
-    }
     if args.repeat > 1 {
         println!("  repeat = {}", args.repeat);
     }
@@ -682,17 +666,11 @@ fn main() {
         let mut times: Vec<f64> = Vec::with_capacity(args.repeat);
         let mut last_result: Option<BenchResult> = None;
 
-        let config = VoronoiConfig::default()
-            .with_preprocess_mode(if args.no_preprocess {
-                PreprocessMode::Disabled
-            } else {
-                PreprocessMode::Weld
-            })
-            .with_local_rebuild_mode(if args.no_local_rebuild {
-                LocalRebuildMode::Disabled
-            } else {
-                LocalRebuildMode::Hull3d
-            });
+        let config = VoronoiConfig::default().with_preprocess_mode(if args.no_preprocess {
+            PreprocessMode::Disabled
+        } else {
+            PreprocessMode::Weld
+        });
 
         for iter in 0..args.repeat {
             if args.repeat > 1 {
@@ -734,13 +712,7 @@ fn main() {
         println!("  Avg verts/cell:{:>8.2}", result.mean_cell_vertices);
 
         if args.validate {
-            validate_output(
-                &points,
-                !args.no_preprocess,
-                !args.no_local_rebuild,
-                &args.dist,
-                args.seed,
-            );
+            validate_output(&points, !args.no_preprocess, &args.dist, args.seed);
         }
 
         results.push(result);

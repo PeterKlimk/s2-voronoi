@@ -13,7 +13,7 @@ use crate::tiled;
 use crate::timing::{Timer, TimingBuilder};
 use crate::{
     CellKillingPolicy, ComputeOutput, ComputeReport, DegenerateMode, DegenerateReport,
-    LocalRebuildMode, LocalRebuildStatus, PreprocessMode, PreprocessReport, VoronoiConfig,
+    PreprocessMode, PreprocessReport, VoronoiConfig,
 };
 use coplanar::maybe_perturb_coplanar;
 use output_resolution::PositiveResolutionReport;
@@ -545,15 +545,7 @@ fn report_core(
                     perturbation_applied,
                 },
                 validation,
-                assembly_edge_mismatch_count: 0,
-                local_rebuild: match config.local_rebuild_mode {
-                    LocalRebuildMode::Disabled => LocalRebuildStatus::Disabled,
-                    LocalRebuildMode::Hull3d => LocalRebuildStatus::NotTriggered,
-                },
                 output_resolution,
-                residual_unpaired_edges: Vec::new(),
-                residual_reconciliation_pairs: Vec::new(),
-                reconciliation_edge_pairs: Vec::new(),
             };
             Ok((ComputeOutput { diagram, report }, positive_resolution))
         },

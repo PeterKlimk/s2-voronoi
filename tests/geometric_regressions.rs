@@ -6,10 +6,7 @@ mod support;
 
 use support::points::TestPoint;
 
-use voronoi_mesh::{
-    compute_with, compute_with_report, validation::validate, LocalRebuildMode, UnitVec3Like,
-    VoronoiConfig,
-};
+use voronoi_mesh::{compute_with_report, validation::validate, UnitVec3Like, VoronoiConfig};
 
 const HEALTHY_F32_DOT_RESIDUAL: f64 = 2.0e-6;
 
@@ -117,15 +114,6 @@ fn assert_aud_002_voronoi_geometry() {
 
 #[test]
 fn aud_002_five_sites_preserve_voronoi_geometry() {
-    let disabled = VoronoiConfig::default().with_local_rebuild_mode(LocalRebuildMode::Disabled);
-    if let Ok(diagram) = compute_with(&aud_002_points(), disabled) {
-        let validation = validate(&diagram);
-        assert!(
-            validation.is_strictly_valid(),
-            "local-rebuild-disabled construction may succeed directly, but never invalidly: {}",
-            validation.headline()
-        );
-    }
     assert_aud_002_voronoi_geometry();
 }
 

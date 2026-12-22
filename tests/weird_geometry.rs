@@ -13,9 +13,7 @@ use support::points::{
     benchmark_cap_points, clustered_cap_points, cubed_sphere_points, great_circle_points,
     hemisphere_points, TestPoint,
 };
-use voronoi_mesh::{
-    compute, validation::validate, DegenerateMode, LocalRebuildMode, PreprocessMode, VoronoiConfig,
-};
+use voronoi_mesh::{compute, validation::validate, DegenerateMode, PreprocessMode, VoronoiConfig};
 
 fn u(x: f32, y: f32, z: f32) -> TestPoint {
     let l = (x * x + y * y + z * z).sqrt();
@@ -147,39 +145,14 @@ fn robust_great_circle_perturbation_solves_rank2_fixture() {
 }
 
 #[test]
-fn dense_cap_frontier_is_strict_without_local_rebuild() {
+fn dense_cap_frontier_is_strict() {
     let points = benchmark_cap_points(50_000, 0.05, 7);
-
-    let raw = voronoi_mesh::compute_with_report(
-        &points,
-        VoronoiConfig::default().with_local_rebuild_mode(LocalRebuildMode::Disabled),
-    )
-    .expect("dense-cap raw path should build");
-
-    assert!(
-        raw.report.validation.is_strictly_valid(),
-        "f64 fallback should resolve the former dense-cap frontier defect upstream: {}",
-        raw.report.validation.headline()
-    );
-    assert!(
-        !raw.report.has_output_residuals(),
-        "raw dense-cap fallback left output-invariant residuals"
-    );
-
-    let rebuilt = voronoi_mesh::compute_with_report(&points, VoronoiConfig::default())
+    let output = voronoi_mesh::compute_with_report(&points, VoronoiConfig::default())
         .expect("default pipeline should solve the dense-cap frontier fixture");
     assert!(
-        rebuilt.report.validation.is_strictly_valid(),
+        output.report.validation.is_strictly_valid(),
         "default pipeline should return a strict-valid dense-cap diagram: {}",
-        rebuilt.report.validation.headline()
-    );
-    assert!(
-        !rebuilt.report.local_rebuild.attempted(),
-        "upstream-valid dense-cap fixture should not invoke local rebuilding"
-    );
-    assert!(
-        !rebuilt.report.has_output_residuals(),
-        "default pipeline should clear output-invariant residuals"
+        output.report.validation.headline()
     );
 }
 
@@ -201,17 +174,13 @@ fn classify_weird_geometry_failures() {
             "latitude_ring_64_near_north_pole",
             pole_with_latitude_ring(64, 0.5),
         ),
-        (
-            "dense_cap_50k_local_rebuild_frontier",
-            benchmark_cap_points(50_000, 0.05, 7),
-        ),
+        ("dense_cap_50k", benchmark_cap_points(50_000, 0.05, 7)),
     ] {
         match voronoi_mesh::compute_with_report(&points, VoronoiConfig::default()) {
             Ok(output) => eprintln!(
-                "WEIRDCASE {name}: ok cells={} validation={} assembly_mismatches={}",
+                "WEIRDCASE {name}: ok cells={} validation={}",
                 output.diagram.effective_cell_count(),
-                output.report.validation.headline(),
-                output.report.assembly_edge_mismatch_count
+                output.report.validation.headline()
             ),
             Err(err) => eprintln!("WEIRDCASE {name}: err {err:?}"),
         }

@@ -602,10 +602,8 @@ pub(crate) fn prepare_cell_mesh_source(
         message: message.into(),
     };
 
-    if source.report.has_output_residuals() {
-        return Err(invalid(
-            "source computation has output or strict-validation residuals",
-        ));
+    if !source.report.validation.is_strictly_valid() {
+        return Err(invalid("source diagram is not strictly valid"));
     }
 
     let effective_count = source.diagram.effective_cell_count();
@@ -992,17 +990,17 @@ mod tests {
         ];
         let mut output = crate::compute_with_report(&points, crate::VoronoiConfig::default())
             .expect("octahedral source should compute");
-        output.report.residual_unpaired_edges.push((0, 1));
+        output.report.validation.boundary_edges = 1;
         let cell_count = output.diagram.num_cells();
 
         let error = output
             .into_elided_cell_mesh()
-            .expect_err("a source with explicit residuals must be rejected");
+            .expect_err("a source reported invalid must be rejected");
         assert_eq!(error.kind(), CellElisionErrorKind::InvalidSource);
         assert_eq!(error.source_output().diagram.num_cells(), cell_count);
         let recovered = error.into_source_output();
         assert_eq!(recovered.diagram.num_cells(), cell_count);
-        assert_eq!(recovered.report.residual_unpaired_edges, [(0, 1)]);
+        assert_eq!(recovered.report.validation.boundary_edges, 1);
     }
 
     #[cfg(feature = "serde")]

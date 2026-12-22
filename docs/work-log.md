@@ -18,8 +18,6 @@ either be moved here or treated as stale.
   reconciliation, local rebuilding, the packed kNN or telemetry are records of that engine.
 - The output contract is unchanged: a consistent, Euler-valid spherical mesh or a defined error. It
   now follows from the construction instead of detection and repair.
-- `LocalRebuildMode`, `LocalRebuildStatus` and the residual fields of `ComputeReport` are inert and
-  kept for source compatibility. Removing them is an open API decision (ENGINE-001).
 - Full strict validation remains available for testing and campaigns without burdening the default
   path.
 
@@ -46,7 +44,7 @@ There is no active P0/P1 correctness defect.
 
 | ID | Priority | Status | Next gate |
 |---|---:|---|---|
-| ENGINE-001 | P2 | Decision | Remove the inert local-rebuild and residual API, or keep it |
+| ENGINE-001 | P2 | Completed | Inert local-rebuild and residual API removed |
 | ENGINE-002 | P3 | Ready | Bound stored-vertex error against the weld radius (see WELD-001) |
 | ENGINE-003 | P2 | Completed | Rims of hemispheres no longer fail or take quadratic time |
 | ENGINE-004 | P3 | Ready | Certification is quadratic for very many nearly cocircular sites |
@@ -125,10 +123,11 @@ There is no active P0/P1 correctness defect.
 ### ENGINE-001 — Inert compatibility API
 
 - **Priority:** P2
-- **Status:** Decision
+- **Status:** Completed
 - `LocalRebuildMode`, `VoronoiConfig::with_local_rebuild_mode`, `ComputeReport::local_rebuild`,
-  `assembly_edge_mismatch_count`, `residual_unpaired_edges` and two hidden fields never report
-  anything. The crate is unreleased, so they can go whenever breaking source is acceptable.
+  `assembly_edge_mismatch_count`, `residual_unpaired_edges` and two hidden fields never reported
+  anything and were removed before the first release, as was `has_output_residuals`, which had come
+  to mean only that `validation` is not strictly valid.
 
 ### ENGINE-002 — Weld radius against stored-vertex error
 

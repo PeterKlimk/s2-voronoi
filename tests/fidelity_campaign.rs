@@ -14,7 +14,7 @@
 mod support;
 
 use support::points::*;
-use voronoi_mesh::{compute_with_report, quality, LocalRebuildMode, VoronoiConfig};
+use voronoi_mesh::{compute_with_report, quality, VoronoiConfig};
 
 fn env_str(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -62,29 +62,16 @@ fn fidelity_case() {
     let param: f32 = env_parse("VORONOI_MESH_CASE_PARAM", 0.0f32);
     let sampled_cells: usize = env_parse("VORONOI_MESH_FIDELITY_CELLS", 1_024usize);
     let edge_samples: usize = env_parse("VORONOI_MESH_FIDELITY_EDGE_SAMPLES", 3usize);
-    let local_rebuild_mode = match env_str("VORONOI_MESH_LOCAL_REBUILD_MODE", "hull3d").as_str() {
-        "hull3d" => LocalRebuildMode::Hull3d,
-        "disabled" => LocalRebuildMode::Disabled,
-        mode => panic!("unknown VORONOI_MESH_LOCAL_REBUILD_MODE '{mode}'"),
-    };
 
     let points = make_points(&dist, n, seed, param);
     let original_n = points.len();
-    let output = compute_with_report(
-        &points,
-        VoronoiConfig::default().with_local_rebuild_mode(local_rebuild_mode),
-    )
-    .unwrap_or_else(|e| panic!("{dist} n={original_n} seed={seed}: compute failed: {e}"));
+    let output = compute_with_report(&points, VoronoiConfig::default())
+        .unwrap_or_else(|e| panic!("{dist} n={original_n} seed={seed}: compute failed: {e}"));
     let validation = &output.report.validation;
     assert!(
         validation.is_strictly_valid(),
         "{dist} n={original_n} seed={seed}: strict validation failed: {validation}"
     );
-    assert!(
-        !output.report.has_output_residuals(),
-        "{dist} n={original_n} seed={seed}: default output retained a residual"
-    );
-
     let mut report = quality::assess_with_config(
         &output.diagram,
         quality::QualityConfig {
@@ -96,13 +83,10 @@ fn fidelity_case() {
         quality::assess_canonicalization(&points, &output.diagram);
 
     println!(
-        "FIDELITYRESULT dist={dist} original_n={original_n} effective_n={} seed={seed} param={param} merged={} perturbed={} pre_defects={} local_rebuild_attempted={} local_rebuild_accepted={} {}",
+        "FIDELITYRESULT dist={dist} original_n={original_n} effective_n={} seed={seed} param={param} merged={} perturbed={} {}",
         output.diagram.effective_cell_count(),
         output.report.preprocess.num_merged,
         output.report.degenerate.perturbation_applied,
-        output.report.assembly_edge_mismatch_count,
-        output.report.local_rebuild.attempted(),
-        output.report.local_rebuild.accepted(),
         report.fidelity_kv_fields(),
     );
 }

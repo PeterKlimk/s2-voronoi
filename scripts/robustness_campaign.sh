@@ -17,9 +17,8 @@
 #   RAYON_NUM_THREADS  intra-build parallelism (default 6)
 #   VORONOI_MESH_VERIFY  set to 1 for the always-on validator gate
 #
-# Each matrix case must succeed, clear all output residuals, and validate
-# strictly. Errors, surviving residuals, invalid output, and process death all
-# fail the campaign.
+# Each matrix case must succeed and validate strictly. Errors, invalid output,
+# and process death all fail the campaign.
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -40,7 +39,7 @@ echo "Binary: $BIN"
 echo "Output: $OUT  (MAX_N=$MAX_N, RAYON_NUM_THREADS=$RAYON_NUM_THREADS)"
 echo
 
-echo "dist,n,seed,param,result,defects,residual_edges,reconciliation_residual,valid,local_rebuild_attempted,local_rebuild_accepted,peak_mb" > "$OUT"
+echo "dist,n,seed,param,result,valid,peak_mb" > "$OUT"
 
 invalid=0
 errored=0
@@ -61,31 +60,22 @@ run_case() { # dist n seed param
     | grep -o 'CASERESULT .*' | head -1)"
   if [ -z "$line" ]; then
     echo "  FAIL $dist n=$n seed=$seed (no CASERESULT — process died, likely OOM)"
-    echo "$dist,$n,$seed,$param,died,-,-,-,-,-,-,-" >> "$OUT"
+    echo "$dist,$n,$seed,$param,died,-,-" >> "$OUT"
     invalid=$((invalid + 1))
     return
   fi
   # Parse "key=value" tokens.
-  local result defects residual_edges reconciliation_residual valid local_rebuild_attempted local_rebuild_accepted peak
+  local result valid peak
   result="$(sed -n 's/.* result=\([^ ]*\).*/\1/p' <<<"$line")"
-  defects="$(sed -n 's/.* defects=\([^ ]*\).*/\1/p' <<<"$line")"
-  residual_edges="$(sed -n 's/.* residual_edges=\([^ ]*\).*/\1/p' <<<"$line")"
-  residual_edges="${residual_edges:--}"
-  reconciliation_residual="$(sed -n 's/.* reconciliation_residual=\([^ ]*\).*/\1/p' <<<"$line")"
-  reconciliation_residual="${reconciliation_residual:--}"
   valid="$(sed -n 's/.* valid=\([^ ]*\).*/\1/p' <<<"$line")"
-  local_rebuild_attempted="$(sed -n 's/.* local_rebuild_attempted=\([^ ]*\).*/\1/p' <<<"$line")"
-  local_rebuild_attempted="${local_rebuild_attempted:--}"
-  local_rebuild_accepted="$(sed -n 's/.* local_rebuild_accepted=\([^ ]*\).*/\1/p' <<<"$line")"
-  local_rebuild_accepted="${local_rebuild_accepted:--}"
   peak="$(sed -n 's/.* peak_mb=\([^ ]*\).*/\1/p' <<<"$line")"
-  echo "$dist,$n,$seed,$param,$result,$defects,$residual_edges,$reconciliation_residual,$valid,$local_rebuild_attempted,$local_rebuild_accepted,$peak" >> "$OUT"
-  printf "  %-11s n=%-8s seed=%-3s result=%-3s defects=%-4s residual=%-4s reconcile=%-3s valid=%-5s rebuild=%s/%s peak=%sMB\n" \
-    "$dist" "$n" "$seed" "$result" "$defects" "$residual_edges" "$reconciliation_residual" "$valid" "$local_rebuild_attempted" "$local_rebuild_accepted" "$peak"
+  echo "$dist,$n,$seed,$param,$result,$valid,$peak" >> "$OUT"
+  printf "  %-11s n=%-8s seed=%-3s result=%-3s valid=%-5s peak=%sMB\n" \
+    "$dist" "$n" "$seed" "$result" "$valid" "$peak"
   if [ "$result" = "err" ]; then
     errored=$((errored + 1))
     invalid=$((invalid + 1))
-  elif [ "$valid" != "true" ] || [ "$residual_edges" != "0" ]; then
+  elif [ "$valid" != "true" ]; then
     invalid=$((invalid + 1))
   fi
 }
@@ -120,11 +110,10 @@ for seed in 1 2 3 4 5; do
   run_case fibonacci  500000 "$seed" 0.001
 done
 
-# Mega (a `param` fraction of points in a tiny cap) exercises the default
-# Hull3d local-rebuild path. It has the same clean-success requirement as every
-# other supported matrix case. Override sizes with MEGA_SIZES.
+# Mega (a `param` fraction of points in a tiny cap) exercises
+# strong density contrast. Override sizes with MEGA_SIZES.
 MEGA_SIZES="${MEGA_SIZES:-100000 500000 1000000}"
-echo "== mega (default Hull3d local rebuild) =="
+echo "== mega =="
 for n in $MEGA_SIZES; do
   for seed in 1 2 3 4 5; do
     run_case mega "$n" "$seed" 0.8

@@ -5,8 +5,9 @@
 Initial release.
 
 - Replaced the kNN clipping engine with a tiled convex hull that shares vertices exactly, so there
-  is no reconciliation or local rebuilding. The API is source compatible; `LocalRebuildMode` and
-  the residual fields of `ComputeReport` no longer do anything. Vertex order differs. Real edges
+  is no reconciliation or local rebuilding. `LocalRebuildMode`, `LocalRebuildStatus`, their
+  uses in `VoronoiConfig` and `ComputeReport`, the mismatch and residual fields of `ComputeReport`
+  and `has_output_residuals` are gone; use `report.validation` instead. Vertex order differs. Real edges
   shorter than about 1e-6 that used to be collapsed are now kept. The `telemetry`, `microbench` and
   `simd_scalar` features and the `VORONOI_MESH_BIN_COUNT` and `VORONOI_MESH_GRID_DENSITY` knobs are
   gone. The old engine is the git tag `archive/knn-clipping-engine`; entries below that describe its

@@ -1,11 +1,11 @@
 #![cfg(feature = "manual_probes")]
 //! Robustness evidence campaign (ignored by default): drive many seeds,
 //! sizes, and distributions through `compute_with_report` and record, per
-//! input, the defect count, reconciliation residuals, and strict validity.
+//! input, strict validity and peak memory.
 //!
-//! Motivation: the residual-defect story must not rest on the handful of
+//! Motivation: the evidence for valid output must not rest on the handful of
 //! historically known sites. Every new natural input either reaches
-//! strict validity (evidence the hardened net holds) or surfaces a defect
+//! strict validity or surfaces a defect
 //! class we have not characterized — which is exactly what we want to find
 //! here rather than in the field.
 //!
@@ -32,9 +32,7 @@
 mod support;
 
 use support::points::*;
-use voronoi_mesh::{
-    compute_with, compute_with_report, validation::validate, LocalRebuildMode, VoronoiConfig,
-};
+use voronoi_mesh::{compute_with_report, VoronoiConfig};
 
 /// Process peak RSS (high-water mark) in MB, from /proc/self/status.
 fn peak_rss_mb() -> u64 {
@@ -97,8 +95,7 @@ fn make_points(dist: &str, n: usize, seed: u64, param: f32) -> Vec<TestPoint> {
 ///
 /// Emits a single machine-parseable `CASERESULT` line. Every matrix case is a
 /// supported finite/default-preprocessed input and therefore must succeed,
-/// clear every reconciliation/local-rebuild residual, and validate strictly. Errors
-/// or surviving diagnostics are campaign failures, not accepted outcomes.
+/// validate strictly. Errors are campaign failures, not accepted outcomes.
 #[test]
 #[ignore]
 fn campaign_case() {
@@ -113,72 +110,26 @@ fn campaign_case() {
     match compute_with_report(&points, VoronoiConfig::default()) {
         Ok(out) => {
             let valid = out.report.validation.is_strictly_valid();
-            let defects = out.report.reconciliation_edge_pairs.len();
-            let reconciliation_residual = out.report.residual_reconciliation_pairs.len();
-            let residual_edges = out.report.residual_unpaired_edges.len() + reconciliation_residual;
-            let local_rebuild_attempted = out.report.local_rebuild.attempted();
-            let local_rebuild_accepted = out.report.local_rebuild.accepted();
             println!(
                 "CASERESULT dist={dist} n={actual_n} seed={seed} param={param} \
-                 result=ok defects={defects} residual_edges={residual_edges} reconciliation_residual={reconciliation_residual} valid={valid} \
-                 local_rebuild_attempted={local_rebuild_attempted} local_rebuild_accepted={local_rebuild_accepted} \
-                 peak_mb={}",
-                peak_rss_mb()
-            );
-            assert!(
-                valid && residual_edges == 0,
-                "{dist} n={actual_n} seed={seed}: default pipeline did not produce a clean, \
-                 strictly valid diagram (valid={valid}, residual_edges={residual_edges})"
-            );
-        }
-        Err(e) => {
-            println!(
-                "CASERESULT dist={dist} n={actual_n} seed={seed} param={param} \
-                 result=err defects=- valid=- peak_mb={} error={e:?}",
-                peak_rss_mb()
-            );
-            panic!("{dist} n={actual_n} seed={seed}: supported campaign case failed: {e}");
-        }
-    }
-}
-
-/// Smaller differential for the actual plain-API contract with local rebuilding
-/// disabled. A clean error is allowed because this mode deliberately refuses
-/// a Hull3d rebuild; any returned diagram must still satisfy the strict sphere
-/// validator. This is separate from `campaign_case`, whose default
-/// matrix requires success for every supported input.
-#[test]
-#[ignore]
-fn campaign_disabled_case() {
-    let dist = env_str("VORONOI_MESH_CASE_DIST", "uniform");
-    let n: usize = env_parse("VORONOI_MESH_CASE_N", 1_000_000usize);
-    let seed: u64 = env_parse("VORONOI_MESH_CASE_SEED", 1u64);
-    let param: f32 = env_parse("VORONOI_MESH_CASE_PARAM", 0.3f32);
-
-    let points = make_points(&dist, n, seed, param);
-    let actual_n = points.len();
-    let config = VoronoiConfig::default().with_local_rebuild_mode(LocalRebuildMode::Disabled);
-
-    match compute_with(&points, config) {
-        Ok(diagram) => {
-            let report = validate(&diagram);
-            let valid = report.is_strictly_valid();
-            println!(
-                "DISABLEDRESULT dist={dist} n={actual_n} seed={seed} param={param} \
                  result=ok valid={valid} peak_mb={}",
                 peak_rss_mb()
             );
             assert!(
                 valid,
-                "{dist} n={actual_n} seed={seed}: disabled-mode plain compute \
-                 returned a diagram that failed strict validation: {report}"
+                "{dist} n={actual_n} seed={seed}: default pipeline did not produce a \
+                 strictly valid diagram: {}",
+                out.report.validation.headline()
             );
         }
-        Err(e) => println!(
-            "DISABLEDRESULT dist={dist} n={actual_n} seed={seed} param={param} \
-             result=err valid=- peak_mb={} error={e:?}",
-            peak_rss_mb()
-        ),
+        Err(e) => {
+            println!(
+                "CASERESULT dist={dist} n={actual_n} seed={seed} param={param} \
+                 result=err valid=- peak_mb={} error={e:?}",
+                peak_rss_mb()
+            );
+            panic!("{dist} n={actual_n} seed={seed}: supported campaign case failed: {e}");
+        }
     }
 }
 
@@ -194,16 +145,9 @@ fn diag_memory_accumulation() {
     for i in 0..6 {
         let pts = random_sphere_points(1_000_000, (i + 1) as u64);
         let out = compute_with_report(&pts, VoronoiConfig::default()).expect("compute");
-        let defects = out.report.reconciliation_edge_pairs.len();
         drop(out);
         drop(pts);
-        println!(
-            "after build {} (1m s{}): RSS {} MB, defects {}",
-            i + 1,
-            i + 1,
-            rss_mb(),
-            defects
-        );
+        println!("after build {} (1m s{}): RSS {} MB", i + 1, i + 1, rss_mb());
     }
     println!("final RSS: {} MB, peak {} MB", rss_mb(), peak_rss_mb());
 }
@@ -214,10 +158,9 @@ fn diag_single_build_peak() {
     let n: usize = env_parse("VORONOI_MESH_CASE_N", 1_000_000usize);
     let pts = random_sphere_points(n, 1);
     let out = compute_with_report(&pts, VoronoiConfig::default()).expect("compute");
-    let defects = out.report.reconciliation_edge_pairs.len();
     let valid = out.report.validation.is_strictly_valid();
     println!(
-        "PEAKPROBE n={n} peak_rss={} MB defects={defects} valid={valid}",
+        "PEAKPROBE n={n} peak_rss={} MB valid={valid}",
         peak_rss_mb()
     );
 }

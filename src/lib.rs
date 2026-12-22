@@ -141,19 +141,6 @@ pub enum PreprocessMode {
     MergeWithin(f32),
 }
 
-/// Has no effect: construction leaves no topology defects to rebuild.
-///
-/// Kept, with [`ComputeReport::local_rebuild`] and the residual fields of
-/// [`ComputeReport`], for source compatibility with the former clipping engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LocalRebuildMode {
-    /// No local rebuilding.
-    Disabled,
-    /// Formerly rebuilt defective neighborhoods with a local 3D hull.
-    Hull3d,
-}
-
 /// Policy for degenerate spherical inputs that do not have a stable
 /// full-dimensional floating-point topology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,34 +206,6 @@ pub struct DegenerateReport {
     pub perturbation_applied: bool,
 }
 
-/// Status of the former local-rebuild pass: never `Rejected` or `Accepted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LocalRebuildStatus {
-    /// The mode was enabled; nothing needed a rebuild.
-    NotTriggered,
-    /// [`LocalRebuildMode::Disabled`] prevented the stage from running.
-    Disabled,
-    /// The stage ran but did not commit a rebuilt diagram.
-    Rejected,
-    /// The rebuilt diagram passed strict validation and was committed.
-    Accepted,
-}
-
-impl LocalRebuildStatus {
-    /// True when the local-rebuild stage ran.
-    #[inline]
-    pub const fn attempted(self) -> bool {
-        matches!(self, Self::Rejected | Self::Accepted)
-    }
-
-    /// True when a rebuilt diagram passed strict validation and was committed.
-    #[inline]
-    pub const fn accepted(self) -> bool {
-        matches!(self, Self::Accepted)
-    }
-}
-
 /// Observable outcome of final exact-zero output canonicalization.
 ///
 /// The storage contract preserves one effective cell per effective generator:
@@ -285,32 +244,8 @@ pub struct ComputeReport {
     pub degenerate: DegenerateReport,
     /// Strict validation of the returned diagram, including its weld mapping.
     pub validation: validation::ValidationReport,
-    /// Always zero: neighbouring cells cannot disagree about a shared edge.
-    pub assembly_edge_mismatch_count: usize,
-    /// Never an attempted rebuild; see [`LocalRebuildMode`].
-    pub local_rebuild: LocalRebuildStatus,
     /// What final exact-zero output canonicalization did this run.
     pub output_resolution: OutputResolutionReport,
-    /// Always empty; see [`ComputeReport::validation`] for the output contract.
-    pub residual_unpaired_edges: Vec<(u32, u32)>,
-    /// Always empty.
-    #[doc(hidden)]
-    pub residual_reconciliation_pairs: Vec<(u32, u32)>,
-    /// Always empty.
-    #[doc(hidden)]
-    pub reconciliation_edge_pairs: Vec<(u32, u32)>,
-}
-
-impl ComputeReport {
-    /// True when the returned report contains output-invariant residuals that
-    /// plain `compute` would reject with an error.
-    #[inline]
-    pub fn has_output_residuals(&self) -> bool {
-        !self.residual_unpaired_edges.is_empty()
-            || !self.residual_reconciliation_pairs.is_empty()
-            || !self.validation.is_strictly_valid()
-            || (self.local_rebuild.attempted() && !self.local_rebuild.accepted())
-    }
 }
 
 /// Output of `compute_with_report`.
@@ -338,8 +273,6 @@ pub struct VoronoiConfig {
     /// diagram rather than receiving duplicated boundaries, so strict
     /// validation passes whether or not welds occur.
     preprocess_mode: PreprocessMode,
-    /// No effect; see [`LocalRebuildMode`].
-    local_rebuild_mode: LocalRebuildMode,
     /// Handling for rank-deficient coplanar inputs.
     ///
     /// The default is [`DegenerateMode::PerturbCoplanar`]: certified affine
@@ -363,7 +296,6 @@ impl Default for VoronoiConfig {
     fn default() -> Self {
         Self {
             preprocess_mode: PreprocessMode::Weld,
-            local_rebuild_mode: LocalRebuildMode::Hull3d,
             degenerate_mode: DegenerateMode::PerturbCoplanar,
             cell_killing_policy: CellKillingPolicy::Preserve,
         }
@@ -375,12 +307,6 @@ impl VoronoiConfig {
     #[inline]
     pub const fn preprocess_mode(&self) -> PreprocessMode {
         self.preprocess_mode
-    }
-
-    /// No effect; see [`LocalRebuildMode`].
-    #[inline]
-    pub const fn local_rebuild_mode(&self) -> LocalRebuildMode {
-        self.local_rebuild_mode
     }
 
     /// Handling for rank-deficient coplanar inputs.
@@ -398,12 +324,6 @@ impl VoronoiConfig {
     /// Set the [`PreprocessMode`].
     pub fn with_preprocess_mode(mut self, mode: PreprocessMode) -> Self {
         self.preprocess_mode = mode;
-        self
-    }
-
-    /// Set the [`LocalRebuildMode`], which has no effect.
-    pub fn with_local_rebuild_mode(mut self, mode: LocalRebuildMode) -> Self {
-        self.local_rebuild_mode = mode;
         self
     }
 
