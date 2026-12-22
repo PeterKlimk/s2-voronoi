@@ -18,6 +18,8 @@ cargo clippy --all-targets
 cargo fmt
 ```
 
+Before merging, run everything CI does with `./scripts/check.sh` (`--full` adds the weekly sweeps).
+
 Useful targeted checks:
 
 ```bash
