@@ -8,9 +8,8 @@
 //!   bench_voronoi --lloyd      Use Lloyd-relaxed points
 //!   bench_voronoi -n 10        Run 10 iterations (for profiling)
 //!
-//! For coarse pipeline timing or algorithmic work telemetry, build with:
+//! For coarse pipeline timing, build with:
 //!   cargo run --release --features tools,timing --bin bench_voronoi
-//!   cargo run --release --features tools,telemetry --bin bench_voronoi
 
 use clap::Parser;
 use glam::Vec3;
@@ -71,7 +70,7 @@ fn fibonacci_sphere_points_with_rng<R: Rng>(n: usize, jitter: f32, rng: &mut R) 
 /// Deterministic cubed-sphere grid with approximately `n` generators.
 ///
 /// The projected quad lattice has O(n) degree-4 Voronoi vertices, so it is a
-/// stable high-reconciliation-work benchmark at otherwise ordinary density.
+/// stable tie-heavy benchmark at otherwise ordinary density.
 /// The returned length is `6 * k * k` for the nearest integral face width.
 fn cubed_sphere_points(n: usize) -> Vec<Vec3> {
     let k = ((n as f64 / 6.0).sqrt().round() as usize).max(1);
@@ -243,7 +242,7 @@ struct Args {
     /// Density-contrast: clustered (caps mixture), bimodal (one dense
     /// cap over a sparse bg), gradient (smooth density ~exp(k·z)), outlier
     /// (uniform plus one tiny pile), splittable (many cell-scale clusters),
-    /// mega (one cap holding a fraction of all points). Reconciliation stress:
+    /// mega (one cap holding a fraction of all points). Many ties:
     /// cubed (deterministic projected quad grid). High-work robustness:
     /// great-circle (narrow perturbed great-circle band), cube-vertices
     /// (eight tight corner clusters; --dist-param is angular spread).
@@ -665,9 +664,6 @@ fn main() {
 
     #[cfg(feature = "timing")]
     println!("  timing = enabled (coarse pipeline wall timing will be printed)");
-
-    #[cfg(feature = "telemetry")]
-    println!("  telemetry = enabled (algorithmic work counters will be printed)");
 
     let mut results: Vec<BenchResult> = Vec::new();
     let mut workspace = args.reuse_workspace.then(VoronoiWorkspace::new);

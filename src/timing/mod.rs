@@ -1,7 +1,6 @@
 //! Low-distortion wall-clock timing at whole-pipeline boundaries.
 //!
-//! Fine hot-path attribution belongs to sampling profilers. Algorithmic work
-//! counters live separately in `crate::telemetry`.
+//! Fine hot-path attribution belongs to sampling profilers.
 
 #[cfg(feature = "timing")]
 mod real;

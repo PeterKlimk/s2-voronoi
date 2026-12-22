@@ -2,13 +2,11 @@
 //! clustered noise: generators spread out at normal density whose Voronoi
 //! diagrams have genuine degree-4+ vertices (4+ cells meeting at one point).
 //!
-//! These pass today via Tier-1 reconcile's coincident-vertex merge (the four
-//! cells at a degree-4 vertex emit different triple-keys at the same point;
-//! proximity-merge collapses them into one degree-4 vertex, leaving the
-//! duplicates as benign orphans). The strict validator accepts degree-4+
+//! Ties are broken consistently by generator index, which gives several
+//! three-cell vertices at (almost) one point; those that are equal in f32 are
+//! then contracted. The strict validator accepts degree-4+
 //! vertices, so the contract is just: strictly valid. These are a regression
-//! guard for the high-degeneracy regime and a heavy exerciser of the reconcile
-//! at O(n) defects (a structured grid produces thousands).
+//! guard for inputs with O(n) ties.
 
 mod support;
 use support::points::{cubed_sphere_points, TestPoint};
@@ -84,10 +82,8 @@ fn cuboctahedron_mixed_degree() {
 
 #[test]
 fn cubed_sphere_grid_degree4_at_scale() {
-    // Structured quad grid: O(n) degree-4 vertices at normal density. Produces
-    // thousands of reconcile defects yet must stay strictly valid (the heavy
-    // exerciser of the coincident-vertex merge path). Kept modest for CI; the
-    // full size sweep is manual.
+    // Structured quad grid: O(n) degree-4 vertices at normal density. Kept
+    // modest for CI; the full size sweep is manual.
     let pts = cubed_sphere_points(6 * 24 * 24, 0); // ~3.5k generators
     assert_valid("cubed_sphere_k24", &pts);
 }

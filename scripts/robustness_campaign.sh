@@ -4,7 +4,7 @@
 #
 # Sweeps seeds / sizes / distributions through the `campaign_case` test,
 # forking a fresh process per case so the OS reclaims memory fully between
-# builds. Peak RSS is bounded to a single build (~2.3 GB at 3M), so this is
+# builds. Peak RSS is bounded to a single build, so this is
 # safe on small-RAM boxes where the in-process sweep OOMs. See the module
 # docs in tests/robustness_campaign.rs for the why.
 #
@@ -13,7 +13,7 @@
 #
 # Environment:
 #   MAX_N            cap on case size (default 3000000 — set higher only on
-#                    a box with RAM headroom; peak is ~0.65 KB/point)
+#                    a box with RAM headroom; peak is ~0.3 KB/point plus validation)
 #   RAYON_NUM_THREADS  intra-build parallelism (default 6)
 #   VORONOI_MESH_VERIFY  set to 1 for the always-on validator gate
 #

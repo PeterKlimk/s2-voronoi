@@ -23,9 +23,8 @@ fn expect_strict_success(name: &str, result: Result<voronoi_mesh::SphericalVoron
 // =============================================================================
 // Great Circle Tests (All Coplanar)
 //
-// NOTE: Pure great circle configurations are beyond the algorithm's design.
-// Gnomonic projection fails for cells spanning >90° from the generator, and
-// coplanar points create cells that wrap around the sphere.
+// NOTE: a pure great circle has no full-dimensional diagram: its cells are
+// lunes that wrap around the sphere.
 // =============================================================================
 
 #[test]
@@ -149,14 +148,9 @@ fn test_cube_vertices_tight() {
 }
 
 #[test]
-fn test_cube_vertices_100k_seed3_defect_carrier() {
-    // Discovered by the robustness campaign: a cheap (~0.5s), deterministic
-    // defect carrier — the only known sphere input that exercises the
-    // post-assembly reconciliation net below the multi-million-point scale (it
-    // produces InBinThirdsMismatch + InBinUnconsumedCheck records that
-    // reconcile or locally rebuild to strict validity). The contract is strict validity;
-    // `compute` additionally errors on any output residual, so this also guards
-    // the always-caught path.
+fn test_cube_vertices_100k_seed3() {
+    // Found by the robustness campaign: the former clipping engine produced
+    // mismatched cells here.
     let points = cube_vertex_stress_points(100_000, 0.01, 3);
     expect_strict_success("cube_vertices_100k_seed3", compute(&points));
 }
@@ -208,14 +202,10 @@ fn test_hemisphere_dense() {
 fn test_hemisphere_origin_outside_hull_is_strict() {
     use voronoi_mesh::{compute_with_report, VoronoiConfig};
 
-    // This origin-outside hull used to deterministically reach Hull3d. Cold
-    // spherical exhaustion recovery can now construct it without local rebuilding, but
-    // either route must preserve the outward solution and return a strict
-    // diagram. Hull3d's face-sign behavior is pinned directly by its unit
-    // regression.
+    // The hull does not contain the origin, so some of its facets face it.
     let points = hemisphere_points(1_000, 1);
     let output = compute_with_report(&points, VoronoiConfig::default())
-        .expect("hemisphere Hull3d regression should compute");
+        .expect("a hemisphere should compute");
     assert!(!output.report.has_output_residuals());
     assert!(output.report.validation.is_strictly_valid());
 }
@@ -376,8 +366,8 @@ fn test_weld_exact_duplicate_pair_strictly_valid_by_default() {
 
 #[test]
 fn test_weld_ulp_cluster_strictly_valid_by_default() {
-    // A 5-point cluster within ~1 ulp hard-fails construction (ClippedAway on
-    // the enclosed micro-cell) without welding; the default weld absorbs it.
+    // A 5-point cluster within ~1 ulp, some of it equal after
+    // canonicalization; the default weld absorbs it.
     let mut points = random_sphere_points(2_000, 11);
     let p = points[500];
     points.push(support::points::TestPoint::new(p.x.next_up(), p.y, p.z));

@@ -737,8 +737,7 @@ fn nearest_generator_index(
     scratch: &mut CubeMapGridScratch,
     query: Vec3,
 ) -> Option<usize> {
-    grid.nearest_unrestricted_slot(query, scratch)
-        .map(|slot| grid.point_indices()[slot as usize] as usize)
+    grid.nearest(query, scratch)
 }
 
 #[cfg(test)]

@@ -21,14 +21,12 @@ pub enum VoronoiError {
     /// A computation option has an unsupported value.
     InvalidConfiguration(String),
 
-    /// The input induced geometry outside the supported clipping model.
-    ///
-    /// This is used for expected algorithm boundaries such as cells that extend beyond the
-    /// generator hemisphere in the gnomonic projection model.
+    /// The input induced geometry that has no full-dimensional diagram: all
+    /// generators lie on one circle.
     UnsupportedGeometry {
-        /// Generator whose cell hit the model boundary.
+        /// A generator involved.
         generator_index: usize,
-        /// Which boundary, and what to do about it.
+        /// What is unsupported, and what to do about it.
         message: String,
     },
 

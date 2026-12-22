@@ -32,7 +32,7 @@ fn test_cell_neighbors_unique() {
         let num_cells = 6 * res * res;
         for cell in 0..num_cells {
             let (face, iu, iv) = cell_to_face_ij(cell, res);
-            let neighbors = grid.cell_neighbors(cell);
+            let neighbors = &grid.topology.neighbors[cell];
             let mut seen = std::collections::HashSet::<u32>::with_capacity(9);
             for &ncell in neighbors.iter() {
                 if ncell == u32::MAX {
@@ -75,47 +75,6 @@ fn test_cell_neighbors_unique() {
                 iv,
                 seen.len()
             );
-        }
-    }
-}
-
-#[test]
-fn test_ring2_unique_non_empty() {
-    for res in [4usize, 5, 8, 16] {
-        let grid = CubeMapGrid::new(&[], res);
-        let num_cells = 6 * res * res;
-        for cell in 0..num_cells {
-            let ring2 = grid.cell_ring2(cell);
-            assert!(
-                !ring2.is_empty(),
-                "ring2 is empty: res={}, cell={}",
-                res,
-                cell
-            );
-            assert!(
-                ring2.len() <= RING2_MAX,
-                "ring2 too large: res={}, cell={}, len={}",
-                res,
-                cell,
-                ring2.len()
-            );
-            let mut seen = std::collections::HashSet::<u32>::with_capacity(ring2.len());
-            for &ncell in ring2 {
-                assert!(
-                    (ncell as usize) < num_cells,
-                    "invalid ring2 cell: res={}, cell={}, ring_cell={}",
-                    res,
-                    cell,
-                    ncell
-                );
-                assert!(
-                    seen.insert(ncell),
-                    "duplicate ring2 cell: res={}, cell={}, ring_cell={}",
-                    res,
-                    cell,
-                    ncell
-                );
-            }
         }
     }
 }

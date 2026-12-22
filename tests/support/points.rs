@@ -135,7 +135,7 @@ pub fn great_circle_points(n: usize, jitter: f32, seed: u64) -> Vec<TestPoint> {
 ///
 /// Includes 6 "anchor" points on the axes to prevent any cell from spanning >90°.
 /// Without anchors, a single clustered region creates cells that extend beyond
-/// the gnomonic projection limit.
+/// a hemisphere.
 pub fn clustered_cap_points(n: usize, cap_radius_rad: f32, seed: u64) -> Vec<TestPoint> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let n_anchors = 6;
@@ -170,9 +170,7 @@ pub fn clustered_cap_points(n: usize, cap_radius_rad: f32, seed: u64) -> Vec<Tes
 
 /// Mega density-contrast: a `frac` fraction of the points packed into a tiny
 /// cap (radius 0.05 rad) around the north pole, the rest uniform over the
-/// sphere. This manufactures the high-degree cocircular degenerate vertices that
-/// drive fallback extraction, reconciliation, and local rebuilding — the only distribution
-/// observed to exercise that path. `frac` is the cap fraction (default 0.8 when
+/// sphere. `frac` is the cap fraction (default 0.8 when
 /// `<= 0`); mirrors `bench_voronoi`'s `mega` distribution.
 pub fn mega_points(n: usize, frac: f32, seed: u64) -> Vec<TestPoint> {
     let frac = if frac > 0.0 { frac.min(1.0) } else { 0.8 };
@@ -237,8 +235,7 @@ fn tangent_cap_point_z<R: Rng + ?Sized>(radius_rad: f32, rng: &mut R) -> TestPoi
 /// projected to the sphere (k chosen so the total is ≈ `n`). Generators sit on a
 /// regular quad lattice, so most Voronoi vertices are (near-)degree-4 — a CLEAN,
 /// spread-out, high-degeneracy construction at normal density (the opposite of
-/// `mega`'s clustered noise). Exercises the reconcile's high-degree / coincident-
-/// vertex merge path at O(n) defects. `seed` is ignored (fully deterministic).
+/// `mega`'s clustered noise). `seed` is ignored (fully deterministic).
 pub fn cubed_sphere_points(n: usize, _seed: u64) -> Vec<TestPoint> {
     let k = ((n as f64 / 6.0).sqrt().round() as usize).max(1);
     let mut pts = Vec::with_capacity(6 * k * k);

@@ -6,7 +6,7 @@
 
 mod diagram;
 
-use crate::{cell_layout::LiveCellLayout, SphericalVoronoi};
+use crate::SphericalVoronoi;
 use rustc_hash::FxHashSet;
 
 use diagram::validate_impl;
@@ -80,8 +80,8 @@ pub struct ValidationReport {
     pub vertices_off_sphere: usize,
     /// Number of vertices that are referenced by no cells.
     ///
-    /// Representation note, not a defect: edge reconciliation may leave unreferenced
-    /// vertices behind rather than paying a compaction pass (they do not
+    /// Representation note, not a defect: contracting zero-length edges may leave
+    /// unreferenced vertices behind rather than paying a compaction pass (they do not
     /// participate in the subdivision and the Euler count ignores them). Use
     /// [`crate::SphericalVoronoi::compact_vertices`] to remove them.
     pub orphan_vertices: usize,
@@ -414,10 +414,8 @@ pub fn validate(diagram: &SphericalVoronoi) -> ValidationReport {
 /// Opt-in post-build verification gate (env `VORONOI_MESH_VERIFY=1`).
 ///
 /// The full topological validator is O(E) and is skipped by the plain
-/// `compute` fast path for speed (the report-returning
-/// entry points already validate unconditionally). With reconciliation
-/// scans gated on detection records, a defect that left no record would
-/// ship silently on those paths. Enabling this runs the validator after
+/// `compute` path for speed (the report-returning
+/// entry points already validate unconditionally). Enabling this runs the validator after
 /// every build and turns any strict-validity failure into an error —
 /// belt-and-braces for callers who want output validity machine-checked
 /// regardless of cost.
@@ -515,16 +513,12 @@ fn sort_edge_uses(edge_uses: &mut [EdgeUse]) {
     edge_uses.sort_unstable_by_key(|edge| edge.key);
 }
 
-/// Exact failure taxonomy shared by the two fail-fast sphere validators.
-///
-/// The public/reporting validator deliberately retains its accumulating
-/// counters; only the strict gates share these first-failure identities.
+/// Failure taxonomy of the fail-fast sphere validator. The public reporting
+/// validator accumulates counters instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StrictValidationIssue {
-    GeneratorCellCountMismatch,
     OffSphereVertex,
     WeldMap,
-    InvalidCellSpan,
     InvalidVertexReference,
     DuplicateVertexInCell,
     DegenerateCell,
@@ -539,10 +533,8 @@ enum StrictValidationIssue {
 impl StrictValidationIssue {
     const fn message(self) -> &'static str {
         match self {
-            Self::GeneratorCellCountMismatch => "generator/cell count mismatch",
             Self::OffSphereVertex => "off-sphere vertex",
             Self::WeldMap => "weld map",
-            Self::InvalidCellSpan => "invalid cell span",
             Self::InvalidVertexReference => "invalid vertex reference",
             Self::DuplicateVertexInCell => "duplicate vertex in cell",
             Self::DegenerateCell => "degenerate cell",
@@ -714,291 +706,6 @@ fn verify_sphere_fast(diagram: &SphericalVoronoi) -> Result<(), &'static str> {
     }
 
     let euler_characteristic = used_vertices as i32 - num_edges as i32 + num_faces as i32;
-    if euler_characteristic != 2 {
-        return Err(StrictValidationIssue::BadEulerCharacteristic.message());
-    }
-
-    Ok(())
-}
-
-/// One chunk's cell-scan output: edge-use records, cell signatures for the
-/// cross-chunk duplicate-cell pass, and the chunk's lexicographically first
-/// error as `(cell, check_rank, message)`.
-struct CellScan {
-    edge_uses: Vec<EdgeUse>,
-    signatures: Vec<(CellSignature, u32)>,
-    err: Option<(u32, u8, StrictValidationIssue)>,
-}
-
-/// Check ranks mirror the sequential validator's within-cell check order, so
-/// the lexicographic minimum over `(cell, rank)` reproduces the sequential
-/// first error exactly: span(0) → vertex-ref/duplicate-vertex(1) →
-/// degenerate(2) → duplicate-cell(3, needs cross-cell info).
-const RANK_SPAN: u8 = 0;
-const RANK_VERTEX: u8 = 1;
-const RANK_DEGENERATE: u8 = 2;
-const RANK_DUP_CELL: u8 = 3;
-
-/// Scan `range` of cells: per-cell structural checks, exact vertex-incidence
-/// counting into the shared atomics, and edge-use/signature collection. Stops
-/// at the first erroring cell — later cells in the chunk can only produce
-/// lexicographically larger errors, and dropped signatures/edge-uses are
-/// irrelevant once any error exists (see the duplicate-cell argument on
-/// `verify_sphere_effective_strict`).
-fn scan_cells_strict(
-    vertices: &[glam::Vec3],
-    layout: LiveCellLayout<'_, '_>,
-    range: std::ops::Range<usize>,
-    vertex_cell_count: &[std::sync::atomic::AtomicU32],
-) -> CellScan {
-    use std::sync::atomic::Ordering::Relaxed;
-    let num_vertices = vertices.len();
-    let mut out = CellScan {
-        edge_uses: Vec::new(),
-        signatures: Vec::with_capacity(range.len()),
-        err: None,
-    };
-    'cells: for ci in range {
-        let Ok(span) = layout.checked_span(ci) else {
-            out.err = Some((ci as u32, RANK_SPAN, StrictValidationIssue::InvalidCellSpan));
-            break 'cells;
-        };
-        let len = span.len();
-
-        let mut seen = CellVertexIds::new(len);
-
-        for &vi in span {
-            if (vi as usize) >= num_vertices {
-                out.err = Some((
-                    ci as u32,
-                    RANK_VERTEX,
-                    StrictValidationIssue::InvalidVertexReference,
-                ));
-                break 'cells;
-            }
-            if !seen.insert(vi) {
-                out.err = Some((
-                    ci as u32,
-                    RANK_VERTEX,
-                    StrictValidationIssue::DuplicateVertexInCell,
-                ));
-                break 'cells;
-            }
-            vertex_cell_count[vi as usize].fetch_add(1, Relaxed);
-        }
-
-        let seen_valid = seen.as_slice();
-        if seen_valid.len() < 3 {
-            out.err = Some((
-                ci as u32,
-                RANK_DEGENERATE,
-                StrictValidationIssue::DegenerateCell,
-            ));
-            break 'cells;
-        }
-
-        // Signature emission mirrors the sequential insert point: after the
-        // rank-0..2 checks, before the edge checks — a cell that fails an edge
-        // check still participates in duplicate-cell detection.
-        if let Some(signature) = cell_signature(seen_valid) {
-            out.signatures.push((signature, ci as u32));
-        }
-
-        for edge_idx in 0..len {
-            let a = span[edge_idx];
-            let b = span[(edge_idx + 1) % len];
-            let (lo, hi, forward) = if a < b { (a, b, true) } else { (b, a, false) };
-            out.edge_uses.push(EdgeUse {
-                key: edge_key(lo, hi),
-                forward,
-                cell: ci as u32,
-            });
-        }
-    }
-    out
-}
-
-/// Strict validation of effective arrays in place — the local-rebuild acceptance gate
-/// (also the plain-path contract check), sharing the strict contract of
-/// `verify_sphere_fast` without cloning the diagram into a `SphericalVoronoi`.
-/// Effective index space has no welded twins, so every cell is its own face
-/// (`num_faces == num_cells`).
-///
-/// The cell scan runs in parallel chunks (feature `parallel`); the verdict and
-/// the reported first error are IDENTICAL to the sequential scan. Per-cell
-/// checks are pure; vertex incidence uses exact shared atomics (read only
-/// after the scan); and the first error is the lexicographic minimum over
-/// `(cell, check_rank)`, which equals the sequential scan's first return.
-/// Duplicate-cell detection moves to a sort-based pass over the emitted
-/// signatures: a chunk stops emitting after its first error, but every
-/// dropped signature belongs to a cell past that error, so any duplicate-cell
-/// error it could have influenced is lexicographically dominated — the
-/// minimum is unchanged. Pinned to `verify_sphere_fast` (kept sequential as
-/// the independent reference) by the differential test
-/// `effective_strict_matches_fast`.
-pub(crate) fn verify_sphere_effective_strict(
-    generators: &[glam::Vec3],
-    vertices: &[glam::Vec3],
-    layout: LiveCellLayout<'_, '_>,
-) -> Result<(), &'static str> {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    let num_cells = layout.cell_count();
-    let num_vertices = vertices.len();
-
-    if generators.len() != num_cells {
-        return Err(StrictValidationIssue::GeneratorCellCountMismatch.message());
-    }
-
-    if vertices.iter().any(|v| !vertex_is_on_sphere(v.x, v.y, v.z)) {
-        return Err(StrictValidationIssue::OffSphereVertex.message());
-    }
-
-    // Exact incidence counters, shared across chunks; only read after the
-    // scan completes. (u32: cannot saturate — total increments are bounded by
-    // `layout.index_count()`.)
-    let vertex_cell_count: Vec<AtomicU32> = (0..num_vertices).map(|_| AtomicU32::new(0)).collect();
-
-    #[cfg(feature = "parallel")]
-    let scans: Vec<CellScan> = {
-        use rayon::prelude::*;
-        let chunk = num_cells
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .max(1024);
-        (0..num_cells.div_ceil(chunk).max(1))
-            .into_par_iter()
-            .map(|i| {
-                let lo = i * chunk;
-                let hi = ((i + 1) * chunk).min(num_cells);
-                scan_cells_strict(vertices, layout, lo..hi, &vertex_cell_count)
-            })
-            .collect()
-    };
-    #[cfg(not(feature = "parallel"))]
-    let scans: Vec<CellScan> = vec![scan_cells_strict(
-        vertices,
-        layout,
-        0..num_cells,
-        &vertex_cell_count,
-    )];
-
-    // Lexicographic-first error across chunks (chunks are disjoint ascending
-    // cell ranges, so per-chunk firsts merge by (cell, rank)).
-    let mut first_err: Option<(u32, u8, StrictValidationIssue)> = None;
-    let lower = |cand: (u32, u8, StrictValidationIssue),
-                 cur: &mut Option<(u32, u8, StrictValidationIssue)>| {
-        if cur.is_none_or(|c| (cand.0, cand.1) < (c.0, c.1)) {
-            *cur = Some(cand);
-        }
-    };
-    for scan in &scans {
-        if let Some(e) = scan.err {
-            lower(e, &mut first_err);
-        }
-    }
-
-    // Duplicate-cell pass over the emitted signatures: sort by (signature,
-    // cell), then each equal-signature run's SECOND cell is where the
-    // sequential scan would have reported the duplicate.
-    let mut signatures: Vec<(CellSignature, u32)> = Vec::with_capacity(num_cells);
-    for scan in &scans {
-        signatures.extend_from_slice(&scan.signatures);
-    }
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::slice::ParallelSliceMut;
-        signatures.par_sort_unstable();
-    }
-    #[cfg(not(feature = "parallel"))]
-    signatures.sort_unstable();
-    for pair in signatures.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            lower(
-                (
-                    pair[1].1,
-                    RANK_DUP_CELL,
-                    StrictValidationIssue::DuplicateCell,
-                ),
-                &mut first_err,
-            );
-            // Runs are cell-ascending, so the first adjacent duplicate in a
-            // run is that run's minimal candidate; keep scanning other runs.
-        }
-    }
-    if let Some((_, _, issue)) = first_err {
-        return Err(issue.message());
-    }
-
-    let mut used_vertices = 0usize;
-    for count in &vertex_cell_count {
-        let count = count.load(Relaxed);
-        if count > 0 {
-            used_vertices += 1;
-            if count < 3 {
-                return Err(StrictValidationIssue::LowIncidenceVertex.message());
-            }
-        }
-    }
-
-    let mut edge_uses: Vec<EdgeUse> = Vec::with_capacity(layout.index_count());
-    for scan in &scans {
-        edge_uses.extend_from_slice(&scan.edge_uses);
-    }
-    sort_edge_uses(&mut edge_uses);
-
-    let mut dsu = DisjointSet::new(num_cells);
-    let mut num_edges = 0usize;
-    let mut i = 0usize;
-    while i < edge_uses.len() {
-        num_edges += 1;
-        let first = edge_uses[i];
-        let mut j = i + 1;
-        while j < edge_uses.len() && edge_uses[j].key == first.key {
-            j += 1;
-        }
-        let group = &edge_uses[i..j];
-        let opposite_pair = group.len() == 2 && group[0].forward != group[1].forward;
-        if classify_edge_uses(group.len(), opposite_pair) != EdgeUseClass::Paired {
-            return Err(StrictValidationIssue::UnpairedOverusedOrMisorientedEdge.message());
-        }
-        let (a, b) = edge_vertices(first.key);
-        let va = vertices[a];
-        let vb = vertices[b];
-        if va.dot(vb) <= -1.0 + ANTIPODAL_DOT_EPS {
-            let class = owner_arc_class(
-                va,
-                vb,
-                generators[group[0].cell as usize],
-                generators[group[1].cell as usize],
-            );
-            if matches!(
-                class,
-                crate::spherical_arc::OwnerArcClass::ExactPi
-                    | crate::spherical_arc::OwnerArcClass::Invalid
-            ) {
-                return Err(StrictValidationIssue::AntipodalEdge.message());
-            }
-        }
-        if group[0].cell != group[1].cell {
-            dsu.union(group[0].cell as usize, group[1].cell as usize);
-        }
-        i = j;
-    }
-
-    let connected_components = if num_cells == 0 {
-        0
-    } else {
-        let mut roots: FxHashSet<usize> =
-            FxHashSet::with_capacity_and_hasher(num_cells, Default::default());
-        for cell_idx in 0..num_cells {
-            roots.insert(dsu.find(cell_idx));
-        }
-        roots.len()
-    };
-    if connected_components != 1 {
-        return Err(StrictValidationIssue::DisconnectedSubdivision.message());
-    }
-
-    let euler_characteristic = used_vertices as i32 - num_edges as i32 + num_cells as i32;
     if euler_characteristic != 2 {
         return Err(StrictValidationIssue::BadEulerCharacteristic.message());
     }

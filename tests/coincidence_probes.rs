@@ -7,7 +7,7 @@
 //! rather than asserting, because they intentionally explore the regime
 //! *below* the supported envelope; the margin data they produce backs the
 //! weld radius in docs/correctness.md. Re-run after changes to the
-//! clipping/dedup numerics to detect boundary drift:
+//! construction numerics to detect boundary drift:
 //!
 //!   cargo test --release --features manual_probes --test coincidence_probes \
 //!     -- --ignored --nocapture

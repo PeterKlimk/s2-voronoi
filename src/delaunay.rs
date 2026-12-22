@@ -12,7 +12,7 @@
 //! welded twins never appear (the same convention as `build_adjacency`).
 //!
 //! Degenerate (cocircular) inputs can leave a vertex with more than three
-//! incident cells after epsilon-edge reconciliation; such a vertex dualizes
+//! incident cells after its zero-length edges are contracted; such a vertex dualizes
 //! to a convex polygon and is fan-triangulated. The choice of fan apex is
 //! the only tie-breaking freedom in the output.
 

@@ -719,7 +719,7 @@ pub(crate) fn finalize_cell_mesh_source(
 pub(crate) fn finish_construction_simplification(
     source: crate::ComputeOutput,
     options: CellSimplificationOptions,
-    internal: crate::knn_clipping::output_resolution::PositiveResolutionReport,
+    internal: crate::pipeline::output_resolution::PositiveResolutionReport,
 ) -> Result<SimplifiedCellMeshOutput, crate::VoronoiError> {
     let prepared = prepare_cell_mesh_source(&source).map_err(|error| match error.kind {
         CellMeshPreparationErrorKind::InvalidSource => {
@@ -833,8 +833,7 @@ pub struct CellElisionReport {
 pub struct CellMeshOutput {
     /// Dense valid spherical cell subdivision.
     pub mesh: SphericalCellMesh,
-    /// Original construction, reconciliation, local-rebuild, and
-    /// output-resolution report.
+    /// Original construction and output-resolution report.
     pub compute_report: crate::ComputeReport,
     /// Outcome of the explicit postprocessing transaction.
     pub elision_report: CellElisionReport,
@@ -882,7 +881,7 @@ fn prepare_elided_cell_mesh(
         (kind, error.message)
     })?;
 
-    let elision = crate::knn_clipping::output_resolution::elide_exact_zero_cells_for_mesh(
+    let elision = crate::pipeline::output_resolution::elide_exact_zero_cells_for_mesh(
         &prepared.generators,
         &prepared.vertices,
         &prepared.cells,

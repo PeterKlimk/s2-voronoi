@@ -160,9 +160,9 @@ fn disabled_weld_cell_killing_points() -> Vec<TestPoint> {
     }
 
     let base = [-0.61, -0.27, 0.74];
-    let theta = 9.0e-8;
-    let phase = 3.0 * 0.071;
-    let ring = 8;
+    let theta = 3.0e-8;
+    let phase = 0.15;
+    let ring = 6;
     let mut points = vec![displaced(base, 0.0, 0.0)];
     for k in 0..ring {
         points.push(displaced(
@@ -262,7 +262,7 @@ fn error_policy_names_generators_with_unrepresentable_cells() {
     let report_generators = check(report_error, points.len());
     let plain_generators = check(plain_error, points.len());
     assert_eq!(report_generators, plain_generators);
-    assert_eq!(report_generators, [1, 10]);
+    assert_eq!(report_generators, [5, 12]);
 
     let world_points: Vec<[f64; 3]> = points
         .iter()
@@ -274,13 +274,13 @@ fn error_policy_names_generators_with_unrepresentable_cells() {
         config(),
     )
     .expect_err("world-input report path must enforce the same policy");
-    assert_eq!(check(world_error, points.len()), [1, 10]);
+    assert_eq!(check(world_error, points.len()), [5, 12]);
 
     // Error indices use the caller's original input space. If an affected
     // effective cell represents a welded class, every original member of that
     // class is named rather than exposing an internal compacted index.
     let mut welded_points = points.clone();
-    welded_points.push(points[1]);
+    welded_points.push(points[5]);
     let welded_error = compute_with_report(
         &welded_points,
         VoronoiConfig::default()
@@ -288,7 +288,7 @@ fn error_policy_names_generators_with_unrepresentable_cells() {
             .with_cell_killing_policy(CellKillingPolicy::Error),
     )
     .expect_err("welded input aliases of an affected cell must be reported");
-    assert_eq!(check(welded_error, welded_points.len()), [1, 10, 18]);
+    assert_eq!(check(welded_error, welded_points.len()), [5, 12, 14]);
 }
 
 #[test]
@@ -309,8 +309,8 @@ fn explicit_elision_returns_a_dense_valid_cell_mesh() {
 
     assert_eq!(resolved.mesh.num_source_inputs(), points.len());
     assert_eq!(resolved.mesh.num_cells(), points.len() - 2);
-    assert_eq!(resolved.mesh.cell_for_input(1), None);
-    assert_eq!(resolved.mesh.cell_for_input(10), None);
+    assert_eq!(resolved.mesh.cell_for_input(5), None);
+    assert_eq!(resolved.mesh.cell_for_input(12), None);
     assert_eq!(resolved.elision_report.effective_cells_elided, 2);
     assert_eq!(resolved.elision_report.source_inputs_elided, 2);
     assert_eq!(resolved.elision_report.exact_zero_edges_detected, 2);
@@ -343,7 +343,7 @@ fn explicit_elision_returns_a_dense_valid_cell_mesh() {
 #[test]
 fn explicit_elision_preserves_welded_source_provenance() {
     let mut welded_points = disabled_weld_cell_killing_points();
-    welded_points.push(welded_points[1]);
+    welded_points.push(welded_points[5]);
     let welded = compute_with_report(
         &welded_points,
         VoronoiConfig::default().with_preprocess_mode(PreprocessMode::MergeWithin(1.0e-10)),
@@ -351,19 +351,19 @@ fn explicit_elision_preserves_welded_source_provenance() {
     .expect("welded extension should compute")
     .into_elided_cell_mesh()
     .expect("welded effective quotient should remain safe");
-    assert_eq!(welded.mesh.num_cells(), 16);
+    assert_eq!(welded.mesh.num_cells(), 12);
     assert_eq!(welded.elision_report.effective_cells_elided, 2);
     assert_eq!(welded.elision_report.source_inputs_elided, 3);
-    assert_eq!(welded.mesh.cell_for_input(1), None);
-    assert_eq!(welded.mesh.cell_for_input(10), None);
-    assert_eq!(welded.mesh.cell_for_input(18), None);
+    assert_eq!(welded.mesh.cell_for_input(5), None);
+    assert_eq!(welded.mesh.cell_for_input(12), None);
+    assert_eq!(welded.mesh.cell_for_input(14), None);
     assert!(welded.mesh.validate().is_strictly_valid());
 }
 
 #[test]
 fn world_input_elision_uses_the_same_unit_quotient() {
     let mut welded_points = disabled_weld_cell_killing_points();
-    welded_points.push(welded_points[1]);
+    welded_points.push(welded_points[5]);
 
     let embedding = SphereEmbedding::new([2.0, -3.0, 5.0], 7.0).unwrap();
     let world_points: Vec<[f64; 3]> = welded_points
@@ -384,8 +384,8 @@ fn world_input_elision_uses_the_same_unit_quotient() {
     .expect("world-input welded extension should compute")
     .into_elided_cell_mesh()
     .expect("world-input adapter must use the same safe unit quotient");
-    assert_eq!(world_resolved.mesh.num_cells(), 16);
-    assert_eq!(world_resolved.mesh.cell_for_input(18), None);
+    assert_eq!(world_resolved.mesh.num_cells(), 12);
+    assert_eq!(world_resolved.mesh.cell_for_input(14), None);
     assert!(world_resolved.mesh.validate().is_strictly_valid());
     let unit_vertex = world_resolved.mesh.vertex(0);
     assert_eq!(

@@ -83,9 +83,8 @@ Usage: bench_run.sh [opts] [-- bench_voronoi_args...]
   -c, --cooldown N    Seconds between rounds (default: 5)
   -p, --pin CORE      Pin to CPU core (default: 0); --no-pin to disable
   -1, --single        Single-threaded (default); --multi to allow rayon
-  -m, --metric M      total|timing_total|input_validation|grid_build|preprocess|
-                      cell_construction|shard_assembly|edge_reconcile|postprocess|
-                      output_remap|output_validation (default: total)
+  -m, --metric M      total|timing_total|input_validation|construction|
+                      resolution|output_remap|output_validation (default: total)
       --no-preprocess Pass --no-preprocess (default); --preprocess to disable
       --              Forward remaining args to bench_voronoi
 EOF

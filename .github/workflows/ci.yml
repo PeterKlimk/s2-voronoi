@@ -28,8 +28,8 @@ jobs:
       - name: Tests (default features)
         run: cargo test --release
       - name: Tests (dev profile, debug assertions)
-        # The packed-kNN and grid code carry debug_asserts that only the dev
-        # profile compiles; without this step they rot invisibly.
+        # debug_asserts are only compiled in the dev profile; without this
+        # step they rot invisibly.
         run: cargo test
       - name: Tests (optimized + debug assertions)
         # Release optimization can expose different control flow/codegen than
@@ -39,12 +39,10 @@ jobs:
         run: cargo test --profile checked
       - name: Tests (serde + glam)
         run: cargo test --release --features serde,glam
-      - name: Check (no default features)
-        run: cargo check --release --no-default-features
+      - name: Tests (no default features)
+        run: cargo test --release --no-default-features
       - name: Check (timing feature)
         run: cargo check --release --features tools,timing
-      - name: Tests (scalar SIMD backend)
-        run: cargo test --release --features simd_scalar --test correctness --test api
       - name: Doc build
         run: cargo doc --no-deps --release
         env:
@@ -73,7 +71,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Fuzz 2M/3M/4M (assert STRICT_VALID)
         run: cargo test --release --test adversarial fuzz -- --ignored --nocapture
+      - name: Concentrated inputs
+        run: cargo test --release --test concentrated -- --ignored
       - name: Coincidence margin probes (diagnostic)
         run: cargo test --release --features manual_probes --test coincidence_probes -- --ignored --nocapture
-      - name: Defect-rate survey (observability, non-asserting)
-        run: cargo test --release --test edge_reconciliation probe_defect_rate -- --ignored --nocapture

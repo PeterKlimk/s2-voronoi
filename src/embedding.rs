@@ -1,6 +1,6 @@
 //! Embed the canonical unit-sphere diagram in world coordinates.
 //!
-//! The clipping backend remains entirely in dimensionless unit-sphere space.
+//! The backend works entirely in dimensionless unit-sphere space.
 //! This module supplies the translation and uniform scale that place that
 //! abstract sphere in a caller's coordinate system.
 
@@ -475,7 +475,7 @@ pub fn compute_on_sphere_with<P: WorldVec3Like>(
     config: VoronoiConfig,
 ) -> Result<SphericalVoronoi, VoronoiError> {
     let projected = project_points(points, embedding)?;
-    crate::knn_clipping::compute::compute_voronoi_knn_clipping_with_config_owned(projected, &config)
+    crate::pipeline::compute(projected, &config)
 }
 
 /// Project world-space sites and compute a simplified unit-sphere cell mesh.
@@ -496,11 +496,7 @@ pub fn compute_on_sphere_simplified_with<P: WorldVec3Like>(
 ) -> Result<crate::SimplifiedCellMeshOutput, VoronoiError> {
     let projected = project_points(points, embedding)?;
     let (output, report) =
-        crate::knn_clipping::compute::compute_voronoi_knn_clipping_simplified_owned(
-            projected,
-            &config,
-            options.chord_threshold(),
-        )?;
+        crate::pipeline::compute_simplified(projected, &config, options.chord_threshold())?;
     crate::cell_mesh::finish_construction_simplification(output, options, report)
 }
 
@@ -511,7 +507,7 @@ pub fn compute_on_sphere_with_report<P: WorldVec3Like>(
     config: VoronoiConfig,
 ) -> Result<ComputeOutput, VoronoiError> {
     let projected = project_points(points, embedding)?;
-    crate::knn_clipping::compute::compute_voronoi_knn_clipping_with_report_owned(projected, &config)
+    crate::pipeline::compute_with_report(projected, &config)
 }
 
 #[cfg(feature = "serde")]

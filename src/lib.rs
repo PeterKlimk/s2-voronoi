@@ -4,7 +4,7 @@
 //! Spherical Voronoi diagrams on the unit sphere (S2).
 //!
 //! This crate computes Voronoi diagrams for points on the unit sphere using
-//! a kNN-driven half-space clipping algorithm.
+//! a tiled convex hull (the Delaunay dual), in parallel.
 //!
 //! ## Requirements
 //!
@@ -74,87 +74,27 @@ mod delaunay;
 mod diagram;
 mod embedding;
 mod error;
-mod fp;
-#[allow(clippy::too_many_arguments)] // generated sorting networks
-pub(crate) mod generated;
 mod measures;
-mod packed_layout;
+mod pipeline;
 pub(crate) mod policy;
 /// Diagnostic quality assessment (bench/comparison tooling only).
 #[cfg(feature = "tools")]
 #[doc(hidden)]
 pub mod quality;
-pub(crate) mod sort;
-mod spatial_order;
+#[cfg(not(feature = "parallel"))]
+mod serial;
 mod spherical_arc;
 #[cfg(test)]
 mod test_support;
-/// Internal small-N sorting-network entry point, exposed for microbenchmarking only.
-#[cfg(feature = "microbench")]
-#[doc(hidden)]
-pub use crate::sort::sort_small as bench_sort_small;
-pub(crate) mod telemetry;
+mod tiled;
 pub(crate) mod timing;
 pub(crate) mod tolerances;
 mod types;
 pub mod validation;
 
-// Conditionally-parallel iteration macros, used by cube_grid and knn_clipping.
-// Note: call sites must have `use rayon::prelude::*` in scope when `parallel` is enabled.
-
-/// Conditionally parallel `into_iter` over an owned collection or range.
-macro_rules! maybe_par_into_iter {
-    ($v:expr) => {{
-        #[cfg(feature = "parallel")]
-        {
-            $v.into_par_iter()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            $v.into_iter()
-        }
-    }};
-}
-
-/// Conditionally bridge an ordered work queue into the parallel pool.
-macro_rules! maybe_par_bridge {
-    ($v:expr) => {{
-        #[cfg(feature = "parallel")]
-        {
-            $v.into_iter().par_bridge()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            $v.into_iter()
-        }
-    }};
-}
-
-/// Conditionally parallel `iter` over a slice reference.
-macro_rules! maybe_par_iter {
-    ($slice:expr) => {{
-        #[cfg(feature = "parallel")]
-        {
-            $slice.par_iter()
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            $slice.iter()
-        }
-    }};
-}
-
 // Internal modules
 pub(crate) mod cube_grid;
-pub(crate) mod knn_clipping;
-pub(crate) mod live_dedup;
 pub mod locate;
-
-/// Run the internal convex-clip microbench harness (feature: `microbench`).
-#[cfg(feature = "microbench")]
-pub fn run_clip_convex_microbench() {
-    knn_clipping::topo2d::run_clip_convex_microbench();
-}
 
 pub use adjacency::CellAdjacency;
 pub use cell_mesh::{
@@ -178,15 +118,14 @@ pub use types::{SpherePoint, SpherePointError, UnitVec3Like, SPHERE_POINT_MAX_NO
 pub enum PreprocessMode {
     /// Do not weld near-coincident generators.
     ///
-    /// Only safe when the caller certifies that no generators are closer than
-    /// the weld radius; sub-radius clusters can otherwise fail construction.
-    /// See `docs/correctness.md`.
+    /// Coincident generators are then an error, and the cells of generators
+    /// closer than the weld radius may not survive rounding to f32. See `docs/correctness.md`.
     Disabled,
     /// Weld generators within the library's fixed weld radius (default).
     ///
     /// The radius (~1.4e-6 chord distance) is derived from f32 input rounding
-    /// with a measured safety margin; welding below it is required for graph
-    /// validity, not input hygiene. Pairs are classified by a strict computed
+    /// with a measured safety margin: cells of closer generators can round to
+    /// nothing. Pairs are classified by a strict computed
     /// f32 squared-distance comparison; equality is not welded. Connected
     /// components are welded transitively to their lowest original index, so
     /// a chain's endpoints need not lie within one radius. Welded generators
@@ -201,15 +140,16 @@ pub enum PreprocessMode {
     MergeWithin(f32),
 }
 
-/// Post-assembly local rebuild policy for rare near-degenerate topology defects.
+/// Has no effect: construction leaves no topology defects to rebuild.
+///
+/// Kept, with [`ComputeReport::local_rebuild`] and the residual fields of
+/// [`ComputeReport`], for source compatibility with the former clipping engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LocalRebuildMode {
-    /// Do not run local rebuilding. Residual unpaired edges remain
-    /// observable through `compute_with_report` and make plain `compute` fail.
+    /// No local rebuilding.
     Disabled,
-    /// Rebuild residual near-degenerate neighborhoods with one normalized local
-    /// 3D hull and accept only if whole-diagram validation passes.
+    /// Formerly rebuilt defective neighborhoods with a local 3D hull.
     Hull3d,
 }
 
@@ -278,11 +218,11 @@ pub struct DegenerateReport {
     pub perturbation_applied: bool,
 }
 
-/// Status of the optional post-assembly local-rebuild pass.
+/// Status of the former local-rebuild pass: never `Rejected` or `Accepted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LocalRebuildStatus {
-    /// The mode was enabled, but the assembled topology did not trigger a rebuild.
+    /// The mode was enabled; nothing needed a rebuild.
     NotTriggered,
     /// [`LocalRebuildMode::Disabled`] prevented the stage from running.
     Disabled,
@@ -314,10 +254,9 @@ impl LocalRebuildStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OutputResolutionReport {
-    /// Unique exact stored-zero edges found after reconciliation and optional
-    /// Hull3d rebuild.
+    /// Unique exact stored-zero edges found after construction.
     pub exact_zero_edges_detected: usize,
-    /// Connected exact stored-zero vertex components found after local rebuilding.
+    /// Connected exact stored-zero vertex components found.
     pub exact_zero_components_detected: usize,
     /// Exact stored-zero edges removed by committed transactions.
     pub exact_zero_edges_contracted: usize,
@@ -345,33 +284,18 @@ pub struct ComputeReport {
     pub degenerate: DegenerateReport,
     /// Strict validation of the returned diagram, including its weld mapping.
     pub validation: validation::ValidationReport,
-    /// Number of shared-edge mismatches observed during live dedup before the
-    /// post-assembly reconciliation and optional local rebuilding.
-    ///
-    /// A non-zero count proves a near-degenerate input exercised the reconciliation
-    /// machinery; it does not mean the returned diagram is invalid. Check
-    /// [`ComputeReport::residual_unpaired_edges`] and
-    /// [`ComputeReport::validation`] for the output contract.
+    /// Always zero: neighbouring cells cannot disagree about a shared edge.
     pub assembly_edge_mismatch_count: usize,
-    /// What the local-rebuild stage did this run.
+    /// Never an attempted rebuild; see [`LocalRebuildMode`].
     pub local_rebuild: LocalRebuildStatus,
     /// What final exact-zero output canonicalization did this run.
     pub output_resolution: OutputResolutionReport,
-    /// Interior edges that remained unpaired, overused, or misoriented after
-    /// reconciliation and were not cleared by an accepted local rebuild.
-    /// `compute` turns these into a loud error; `compute_with_report` surfaces
-    /// them for diagnostics.
+    /// Always empty; see [`ComputeReport::validation`] for the output contract.
     pub residual_unpaired_edges: Vec<(u32, u32)>,
-    /// EXPERIMENTAL DIAGNOSTIC: dense effective-generator pairs rejected by
-    /// the no-chain diameter policy and not cleared by an accepted Hull3d
-    /// rebuild. Indices correspond to [`SphericalVoronoi::iter_effective_cells`].
+    /// Always empty.
     #[doc(hidden)]
     pub residual_reconciliation_pairs: Vec<(u32, u32)>,
-    /// EXPERIMENTAL DIAGNOSTIC: unresolved shared-edge generator pairs handed
-    /// to post-assembly reconciliation. Indices correspond to
-    /// [`SphericalVoronoi::iter_effective_cells`]. This contains synthesized
-    /// final residuals as well as the records counted by
-    /// [`ComputeReport::assembly_edge_mismatch_count`].
+    /// Always empty.
     #[doc(hidden)]
     pub reconciliation_edge_pairs: Vec<(u32, u32)>,
 }
@@ -413,11 +337,7 @@ pub struct VoronoiConfig {
     /// diagram rather than receiving duplicated boundaries, so strict
     /// validation passes whether or not welds occur.
     preprocess_mode: PreprocessMode,
-    /// Cold-path local rebuilding for rare near-degenerate clipping defects.
-    ///
-    /// The default tries a normalized local 3D hull rebuild and accepts it only
-    /// when strict validation succeeds. Disable this for diagnostics or to
-    /// reproduce the raw fast-path residual/error behavior.
+    /// No effect; see [`LocalRebuildMode`].
     local_rebuild_mode: LocalRebuildMode,
     /// Handling for rank-deficient coplanar inputs.
     ///
@@ -456,7 +376,7 @@ impl VoronoiConfig {
         self.preprocess_mode
     }
 
-    /// Cold-path local rebuilding policy.
+    /// No effect; see [`LocalRebuildMode`].
     #[inline]
     pub const fn local_rebuild_mode(&self) -> LocalRebuildMode {
         self.local_rebuild_mode
@@ -480,7 +400,7 @@ impl VoronoiConfig {
         self
     }
 
-    /// Set the [`LocalRebuildMode`].
+    /// Set the [`LocalRebuildMode`], which has no effect.
     pub fn with_local_rebuild_mode(mut self, mode: LocalRebuildMode) -> Self {
         self.local_rebuild_mode = mode;
         self
@@ -501,18 +421,14 @@ impl VoronoiConfig {
 
 /// Caller-owned reusable storage for repeated Voronoi computations.
 ///
-/// A workspace retains per-worker construction buffers between calls. This
-/// avoids reallocating and initializing point-count-sized scratch tables when
-/// repeatedly building diagrams of a similar size. It also retains immutable
-/// cube-grid topology for up to two recently used resolutions. It never retains
-/// input or output geometry, and using it does not change numerical or
-/// topological behavior.
+/// A workspace retains the sorted site index and the per-worker construction
+/// buffers between calls, which saves allocating and initializing them again.
+/// Using it does not change results.
 ///
-/// Retained memory is proportional to the number of points, active worker
-/// threads, and cached grid resolutions. Call [`clear`](Self::clear) to release
-/// it. Ordinary [`compute`] calls retain no workspace memory.
+/// Retained memory is proportional to the number of points, plus a buffer per
+/// worker thread. Call [`clear`](Self::clear) to release it. Ordinary [`compute`] calls retain no workspace memory.
 pub struct VoronoiWorkspace {
-    inner: knn_clipping::driver::BuildWorkspace,
+    inner: tiled::Workspace,
 }
 
 impl Default for VoronoiWorkspace {
@@ -525,7 +441,7 @@ impl VoronoiWorkspace {
     /// Create an empty reusable workspace.
     pub fn new() -> Self {
         Self {
-            inner: knn_clipping::driver::BuildWorkspace::new(),
+            inner: tiled::Workspace::default(),
         }
     }
 
@@ -546,23 +462,19 @@ impl VoronoiWorkspace {
         config: VoronoiConfig,
     ) -> Result<SphericalVoronoi, VoronoiError> {
         let vec3_points = backend_points(points)?;
-        knn_clipping::compute::compute_voronoi_knn_clipping_with_workspace_owned(
-            vec3_points,
-            &config,
-            &self.inner,
-        )
+        pipeline::compute_in(vec3_points, &config, &mut self.inner)
     }
 
     /// Release all retained construction scratch.
     pub fn clear(&mut self) {
-        self.inner.clear();
+        self.inner = tiled::Workspace::default();
     }
 }
 
 /// Compute a spherical Voronoi diagram with default settings.
 ///
-/// Errors are returned for invalid inputs, unsupported geometry in this
-/// clipping model, or unrecoverable internal failures.
+/// Errors are returned for invalid inputs, unsupported geometry (all
+/// points on one circle in [`DegenerateMode::Strict`]), or internal failures.
 pub fn compute<P: UnitVec3Like>(points: &[P]) -> Result<SphericalVoronoi, VoronoiError> {
     compute_with(points, VoronoiConfig::default())
 }
@@ -614,7 +526,7 @@ pub fn compute_with<P: UnitVec3Like>(
     config: VoronoiConfig,
 ) -> Result<SphericalVoronoi, VoronoiError> {
     let vec3_points = backend_points(points)?;
-    knn_clipping::compute::compute_voronoi_knn_clipping_with_config_owned(vec3_points, &config)
+    pipeline::compute(vec3_points, &config)
 }
 
 /// Compute through a coordinate extractor with explicit configuration.
@@ -630,7 +542,7 @@ where
     F: Fn(&T) -> [f32; 3],
 {
     let vec3_points = collect_points_by(points, xyz)?;
-    knn_clipping::compute::compute_voronoi_knn_clipping_with_config_owned(vec3_points, &config)
+    pipeline::compute(vec3_points, &config)
 }
 
 /// Compute a spherical Voronoi diagram and return observable preprocessing and
@@ -640,7 +552,7 @@ pub fn compute_with_report<P: UnitVec3Like>(
     config: VoronoiConfig,
 ) -> Result<ComputeOutput, VoronoiError> {
     let vec3_points = backend_points(points)?;
-    knn_clipping::compute::compute_voronoi_knn_clipping_with_report_owned(vec3_points, &config)
+    pipeline::compute_with_report(vec3_points, &config)
 }
 
 /// Compute and simplify positive edges using a threshold known before cell
@@ -675,11 +587,8 @@ pub fn compute_simplified_with<P: UnitVec3Like>(
     options: CellSimplificationOptions,
 ) -> Result<SimplifiedCellMeshOutput, VoronoiError> {
     let vec3_points = backend_points(points)?;
-    let (output, report) = knn_clipping::compute::compute_voronoi_knn_clipping_simplified_owned(
-        vec3_points,
-        &config,
-        options.chord_threshold(),
-    )?;
+    let (output, report) =
+        pipeline::compute_simplified(vec3_points, &config, options.chord_threshold())?;
     cell_mesh::finish_construction_simplification(output, options, report)
 }
 
@@ -694,11 +603,8 @@ where
     F: Fn(&T) -> [f32; 3],
 {
     let vec3_points = collect_points_by(points, xyz)?;
-    let (output, report) = knn_clipping::compute::compute_voronoi_knn_clipping_simplified_owned(
-        vec3_points,
-        &config,
-        options.chord_threshold(),
-    )?;
+    let (output, report) =
+        pipeline::compute_simplified(vec3_points, &config, options.chord_threshold())?;
     cell_mesh::finish_construction_simplification(output, options, report)
 }
 
@@ -715,5 +621,5 @@ where
     F: Fn(&T) -> [f32; 3],
 {
     let vec3_points = collect_points_by(points, xyz)?;
-    knn_clipping::compute::compute_voronoi_knn_clipping_with_report_owned(vec3_points, &config)
+    pipeline::compute_with_report(vec3_points, &config)
 }

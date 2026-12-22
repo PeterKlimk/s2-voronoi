@@ -91,7 +91,7 @@ impl SphericalVoronoi {
 
     /// Create a diagram from raw parts using VoronoiCell and Vec3.
     ///
-    /// This is the internal constructor used by knn_clipping backend.
+    /// This is the internal constructor used by the compute pipeline.
     pub(crate) fn from_raw_parts(
         generators: Vec<Vec3>,
         vertices: Vec<Vec3>,
@@ -101,11 +101,9 @@ impl SphericalVoronoi {
     ) -> Self {
         debug_assert!(weld_map.as_ref().is_none_or(|m| m.len() == cells.len()));
         // SAFETY: all backend producers use the audited f64-normalize-then-
-        // round storage rule before assembly. Reconciliation only selects or
-        // reuses those certified positions.
+        // round storage rule.
         let generators = unsafe { crate::types::sphere_points_from_vec3(generators) };
-        // SAFETY: same producer invariant as generators; Hull3d minted
-        // vertices use the same canonical storage rule.
+        // SAFETY: same producer invariant as generators.
         let vertices = unsafe { crate::types::sphere_points_from_vec3(vertices) };
         Self {
             generators,
@@ -323,7 +321,7 @@ impl SphericalVoronoi {
 
     /// Remove vertices that no cell references and compact the index storage.
     ///
-    /// Edge reconciliation may leave a handful of unreferenced vertices behind rather
+    /// Contracting zero-length edges leaves unreferenced vertices behind rather
     /// than paying this pass on every computation (see the orphan-vertices
     /// representation note in `docs/correctness.md`). Call this when
     /// a dense vertex array matters (serialization, GPU upload). Vertex
@@ -520,8 +518,8 @@ mod wire {
                         w.cell_indices.len()
                     ));
                 }
-                // Only LIVE spans are validated: in-place reconciliation can
-                // legitimately leave stale never-read slots in the buffer tail.
+                // Only LIVE spans are validated: contracting edges in
+                // place can leave stale never-read slots in the buffer tail.
                 if let Some(&vi) = w.cell_indices[start..end]
                     .iter()
                     .find(|&&vi| vi as usize >= w.vertices.len())

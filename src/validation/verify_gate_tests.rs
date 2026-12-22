@@ -7,13 +7,8 @@ fn strict_issue_messages_are_stable() {
     use StrictValidationIssue as Issue;
 
     let cases = [
-        (
-            Issue::GeneratorCellCountMismatch,
-            "generator/cell count mismatch",
-        ),
         (Issue::OffSphereVertex, "off-sphere vertex"),
         (Issue::WeldMap, "weld map"),
-        (Issue::InvalidCellSpan, "invalid cell span"),
         (Issue::InvalidVertexReference, "invalid vertex reference"),
         (Issue::DuplicateVertexInCell, "duplicate vertex in cell"),
         (Issue::DegenerateCell, "degenerate cell"),
@@ -147,14 +142,6 @@ fn assert_strict_reason(
     assert_eq!(generators.len(), cells.len(), "test fixture cardinality");
     let diagram = diagram_from_effective(generators, vertices, cells, cell_indices);
     assert_eq!(verify_sphere_fast(&diagram), Err(expected));
-    assert_eq!(
-        verify_sphere_effective_strict(
-            generators,
-            vertices,
-            LiveCellLayout::new(cells, cell_indices),
-        ),
-        Err(expected)
-    );
 }
 
 fn diagram_from_effective(
@@ -173,80 +160,20 @@ fn diagram_from_effective(
     )
 }
 
-/// The slice validator must reach the SAME verdict (and first error) as the
-/// canonical `verify_sphere_fast` it stands in for at the local-rebuild gate.
-fn assert_agree(d: &SphericalVoronoi) {
-    let (v, c, ci) = effective_arrays(d);
-    let generators = effective_generators(d);
-    let fast = verify_sphere_fast(d);
-    let eff = verify_sphere_effective_strict(&generators, &v, LiveCellLayout::new(&c, &ci));
-    assert_eq!(fast, eff, "fast={fast:?} effective={eff:?}");
-}
-
 #[test]
-fn effective_strict_matches_fast() {
-    // Valid: a real computed diagram (no coincident points => no weld map).
+fn a_duplicated_cell_is_rejected() {
     let good = crate::compute(&fib_sphere(64)).expect("compute");
-    assert!(
-        verify_sphere_fast(&good).is_ok(),
-        "compute output must be valid"
-    );
-    assert_agree(&good);
-
-    // Invalid: three unpaired interior edges + degree-1 vertices.
-    assert_agree(&invalid_diagram());
-
-    // Invalid: a vertex repeated within one cell.
-    assert_agree(&SphericalVoronoi::from_raw_parts(
-        vec![Vec3::new(0.0, 0.0, 1.0)],
-        vec![
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-        ],
-        vec![crate::diagram::VoronoiCell::new(0, 4)],
-        vec![0, 1, 0, 2],
-        None,
-    ));
-
-    // Invalid: two cells with identical boundaries (duplicate cell) — pins
-    // the sort-based duplicate-signature pass against the incremental
-    // hashset the sequential reference uses.
-    let (v, mut c, mut ci) = effective_arrays(&good);
-    let first = c[0];
-    ci.extend_from_within(first.vertex_start()..first.vertex_start() + first.vertex_count());
-    c.push(crate::diagram::VoronoiCell::new(
-        (ci.len() - first.vertex_count()) as u32,
+    assert!(verify_sphere_fast(&good).is_ok());
+    let (vertices, mut cells, mut indices) = effective_arrays(&good);
+    let first = cells[0];
+    let start = indices.len() as u32;
+    indices.extend_from_within(first.vertex_start()..first.vertex_start() + first.vertex_count());
+    cells.push(crate::diagram::VoronoiCell::new(
+        start,
         first.vertex_count() as u16,
     ));
-    let generators = vec![Vec3::new(0.0, 0.0, 1.0); c.len()];
-    let dup_cell = SphericalVoronoi::from_raw_parts(generators, v, c, ci, None);
-    assert!(verify_sphere_fast(&dup_cell).is_err());
-    assert_agree(&dup_cell);
-
-    // Raw effective arrays can still be rejected before they become a
-    // diagram. A checked SpherePoint-backed SphericalVoronoi cannot safely
-    // contain these coordinates, so there is intentionally no
-    // verify_sphere_fast comparison for these cases.
-    let (mut v, c, ci) = effective_arrays(&good);
-    v[0] *= 2.0;
-    let generators = vec![Vec3::new(0.0, 0.0, 1.0); c.len()];
-    assert_eq!(
-        verify_sphere_effective_strict(&generators, &v, LiveCellLayout::new(&c, &ci)),
-        Err("off-sphere vertex")
-    );
-
-    // Invalid: non-finite coordinates must not exploit NaN comparison
-    // semantics in the effective-array gate.
-    for coordinate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let (mut v, c, ci) = effective_arrays(&good);
-        v[0].x = coordinate;
-        let generators = vec![Vec3::new(0.0, 0.0, 1.0); c.len()];
-        assert_eq!(
-            verify_sphere_effective_strict(&generators, &v, LiveCellLayout::new(&c, &ci)),
-            Err("off-sphere vertex")
-        );
-    }
+    let generators = vec![Vec3::Z; cells.len()];
+    assert_strict_reason(&generators, &vertices, &cells, &indices, "duplicate cell");
 }
 
 #[test]
@@ -456,32 +383,6 @@ fn strict_negative_controls_pin_shared_reasons() {
         &cells,
         &indices,
         "bad euler characteristic",
-    );
-}
-
-#[test]
-fn effective_strict_pins_raw_structure_reasons() {
-    let good = crate::compute(&fib_sphere(64)).expect("compute");
-    let generators = effective_generators(&good);
-    let (vertices, mut cells, indices) = effective_arrays(&good);
-
-    assert_eq!(
-        verify_sphere_effective_strict(
-            &generators[..generators.len() - 1],
-            &vertices,
-            LiveCellLayout::new(&cells, &indices),
-        ),
-        Err("generator/cell count mismatch")
-    );
-
-    cells[0] = crate::diagram::VoronoiCell::new(indices.len() as u32, 1);
-    assert_eq!(
-        verify_sphere_effective_strict(
-            &generators,
-            &vertices,
-            LiveCellLayout::new(&cells, &indices),
-        ),
-        Err("invalid cell span")
     );
 }
 

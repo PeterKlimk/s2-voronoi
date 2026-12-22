@@ -1,116 +1,37 @@
-//! Cube-map spatial index for unit-sphere construction and point location.
+//! Cube-map spatial index for point location on the unit sphere.
 //!
 //! The grid projects the sphere onto six cube faces, subdivides each face, and
-//! stores generators in cell order. Its query layer supplies certified,
-//! resumable nearest-candidate frontiers: a packed batched front end handles
-//! the common construction path, directed shell traversal resumes it when
-//! needed, and unrestricted shell traversal serves point location. The same
-//! storage also supports preprocessing weld scans and an optional dense-cell
-//! side index.
+//! stores generators in cell order. A query scans shells of cells around its
+//! own until no farther cell can hold a nearer generator.
 
 mod build;
-mod dense;
-pub(crate) mod packed_knn;
+mod nearest;
 mod projection;
-mod query;
-mod weld;
-pub(crate) use weld::{is_weld_pair, MAX_RETAINED_WELD_PAIRS};
 
-pub(crate) use packed_knn::PackedQuery;
-pub(crate) use projection::{cell_to_face_ij, face_uv_to_3d, st_to_uv};
-use projection::{face_uv_to_cell, point_to_face_uv};
-pub(crate) use query::{
-    neighbor_key_dist_sq, neighbor_key_slot, DirectedEligibility, DirectedNeighborBatch,
-    DirectedNeighborBatchSource, DirectedNeighborFrontier, DirectedNeighborStream, NeighborKey,
-};
+use projection::{cell_to_face_ij, face_uv_to_3d, face_uv_to_cell, point_to_face_uv, st_to_uv};
 
 use glam::Vec3;
-use std::sync::Arc;
 
-/// Slot-ordered point record: a point's position fused with its global point
-/// index into one 16-byte, cache-line-aligned record. The clip hot loop gathers
-/// a neighbor's position *and* its index with a single random by-slot load
-/// (one cache line) instead of two separate random loads into `cell_points_aos`
-/// and `point_indices`. `align(16)` guarantees each record sits within one 64-B
-/// line (no straddle, 4 per line).
-#[repr(C, align(16))]
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) struct SlotPoint {
-    /// The point's position (bit-identical to `points[idx]`).
-    pub pos: Vec3,
-    /// The point's global index into the original `points` slice.
-    pub idx: u32,
-}
+pub(crate) use nearest::CubeMapGridScratch;
 
-/// Non-clock telemetry describing choices made while building a query grid.
-#[cfg(feature = "telemetry")]
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CubeMapGridBuildTelemetry {
-    pub input_order_abs_delta: u64,
-    pub input_order_pairs: u64,
-    pub materialize_coordinates_by_slot: bool,
-    pub topology_overlapped: bool,
-    pub topology_reused: bool,
-}
-
-#[cfg(not(feature = "telemetry"))]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct CubeMapGridBuildTelemetry;
-
-// A regular 3×3 neighborhood has a ring-2 size of 16. The stitched cube surface can be slightly
-// less regular near cube vertices, where a "3×3" neighborhood has only 7 unique neighbors (one
-// diagonal is missing because only 3 faces meet at a cube vertex); 16 remains the safe cap.
-const RING2_MAX: usize = 16;
-
-pub(crate) struct GridTopology {
-    pub(super) neighbors: Vec<[u32; 9]>,
-    pub(super) ring2: Vec<[u32; RING2_MAX]>,
-    pub(super) ring2_lens: Vec<u8>,
-    pub(super) cell_centers: Vec<Vec3>,
-    pub(super) cell_center_inv_norms: Vec<f64>,
-    pub(super) cell_cos_radius: Vec<f32>,
-    pub(super) cell_sin_radius: Vec<f32>,
-    pub(super) u_line_planes: Vec<Vec3>,
-    pub(super) v_line_planes: Vec<Vec3>,
+struct GridTopology {
+    /// Each cell with its up to 8 neighbors; `u32::MAX` pads.
+    neighbors: Vec<[u32; 9]>,
+    cell_centers: Vec<Vec3>,
+    cell_center_inv_norms: Vec<f64>,
+    cell_cos_radius: Vec<f32>,
+    cell_sin_radius: Vec<f32>,
 }
 
 /// Cube-map spatial grid for points on unit sphere.
 pub(crate) struct CubeMapGrid {
-    pub(super) res: usize,
-    /// Start index into point_indices for each cell, plus final length.
-    /// Length: 6 * res² + 1
-    pub(super) cell_offsets: Vec<u32>,
-    /// Point indices grouped by cell.
-    /// Length: n (number of points)
-    pub(super) point_indices: Vec<u32>,
-    /// Precomputed cell index per point (for fast query start).
-    /// Length: n (number of points)
-    point_cells: Vec<u32>,
-    /// Resolution-only immutable topology, shareable by repeated workspace builds.
-    pub(super) topology: Arc<GridTopology>,
-
-    // === SoA layout: points stored contiguous by cell ===
-    /// X coordinates of points, ordered by cell (use cell_offsets for ranges).
-    pub(super) cell_points_x: Vec<f32>,
-    /// Y coordinates of points, ordered by cell.
-    pub(super) cell_points_y: Vec<f32>,
-    /// Z coordinates of points, ordered by cell.
-    pub(super) cell_points_z: Vec<f32>,
-
-    /// AoS copy of the point positions in slot order (parallel to
-    /// `cell_points_{x,y,z}`). The clip path gathers a neighbor's position by
-    /// slot from here: slot order is the grid's spatial order, so a cell's
-    /// neighbors hit a clustered region (cache-friendly), and AoS is one cache
-    /// line per point — unlike the cold scattered `points[global_idx]` gather
-    /// or the 3-cache-line SoA read. Kept in sync with `cell_points_{x,y,z}`
-    /// (built at construction and rebuilt by `compact_welded`).
-    pub(super) cell_points_aos: Vec<SlotPoint>,
-
-    /// Dense-cell sub-index ("punch 1", axis-sort): present only when some cell
-    /// exceeds `DENSE_CELL_THRESHOLD` (rare). Side structure; does not affect
-    /// the SoA. Consulted by the directed packed center pass to band-prune the
-    /// O(occ²) full-cell scan (see `packed_knn::scratch::prepare`).
-    dense_index: Option<dense::DenseCellIndex>,
+    res: usize,
+    /// First slot of each cell, plus the number of points.
+    cell_offsets: Vec<u32>,
+    /// By slot: index of the point, and its position.
+    point_indices: Vec<u32>,
+    slot_points: Vec<Vec3>,
+    topology: GridTopology,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -235,25 +156,6 @@ fn diagonal_from_edge_neighbors(center: u32, a: u32, b: u32, res: usize) -> u32 
     }
 
     found.unwrap_or(u32::MAX)
-}
-
-/// Reusable per-query scratch buffers.
-///
-/// For performance (especially parallel queries), prefer `CubeMapGrid::make_scratch()`.
-pub(crate) struct CubeMapGridScratch {
-    /// Cell visitation stamps for the retained shell schedule.
-    visited_stamp: Vec<u32>,
-    stamp: u32,
-    /// Start cell for the retained query-independent shell schedule.
-    shell_schedule_start: u32,
-    /// BFS cells in discovery order. Layers are delimited by
-    /// `shell_layer_offsets`.
-    shell_schedule_cells: Vec<u32>,
-    /// Start offsets for every complete retained layer, plus the current end.
-    shell_layer_offsets: Vec<usize>,
-    /// Packed `(descending total-order dot, ascending slot)` keys for the
-    /// pending shell batch.
-    pending: Vec<u64>,
 }
 
 #[cfg(test)]

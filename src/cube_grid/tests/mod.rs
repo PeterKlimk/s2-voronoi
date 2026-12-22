@@ -1,3 +1,3 @@
 mod bounds;
-mod nn_contract;
+mod nearest;
 mod topology;

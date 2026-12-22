@@ -3,8 +3,9 @@
 
 Each measurement is one process pinned to the first logical CPU of T distinct
 cores; thread counts above the core count add SMT siblings. Backend order
-alternates by round. The crate is also run with VORONOI_MESH_BIN_COUNT=2T when
-that exceeds its 96-bin default, so a fixed layout cannot handicap it.
+alternates by round. The crate now uses the
+same engine, so check out the tag archive/knn-clipping-engine to compare against
+the former one.
 """
 
 import argparse
@@ -60,18 +61,16 @@ def main() -> None:
                 for t in threads:
                     if t > len(cpus):
                         parser.error(f"{t} threads requested, {len(cpus)} CPUs available")
-                    runs = [("crate", crate, {}), ("tiled", tiled, {})]
-                    if 2 * t > 96:
-                        runs.append(("crate-2T-bins", crate, {"VORONOI_MESH_BIN_COUNT": str(2 * t)}))
+                    runs = [("crate", crate), ("tiled", tiled)]
                     if round_ % 2:
                         runs.reverse()
-                    for name, binary, extra in runs:
+                    for name, binary in runs:
                         command = ["taskset", "-c", ",".join(map(str, cpus[:t])), binary, data]
                         if args.interleave:
                             command = ["numactl", "--interleave=all"] + command
                         text = subprocess.run(
                             command, check=True, text=True, capture_output=True,
-                            env={**os.environ, "RAYON_NUM_THREADS": str(t), **extra}).stdout
+                            env={**os.environ, "RAYON_NUM_THREADS": str(t)}).stdout
                         ms = float(re.search(r"construct_ms=([0-9.]+)", text)[1])
                         results[dist, size, t, name].append(ms)
                         print(f"{name},{dist},{size},{t},{round_},{ms:.1f}", flush=True)

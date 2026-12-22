@@ -3,8 +3,8 @@
 //!
 //! Locators are built on demand from a computed diagram (one grid build
 //! over the generators) and answer repeated queries in near-constant time
-//! via the same shell-expansion layers the construction pipeline uses:
-//! reduce each layer to its nearest resident until the ring certificate
+//! by expanding shells of grid cells: reduce each
+//! layer to its nearest resident until the ring certificate
 //! proves no unseen generator can beat the best found. Queries take `&mut self`
 //! (each locator carries its own scratch); clone the locator for use from
 //! multiple threads.
@@ -237,10 +237,9 @@ fn sphere_locate_core(
     scratch: &mut CubeMapGridScratch,
     query: Vec3,
 ) -> usize {
-    let slot = grid
-        .nearest_unrestricted_slot(query, scratch)
+    let idx = grid
+        .nearest(query, scratch)
         .expect("locator requires a non-empty diagram");
-    let idx = grid.point_indices()[slot as usize] as usize;
     match canonical {
         Some(map) => map[idx] as usize,
         None => idx,

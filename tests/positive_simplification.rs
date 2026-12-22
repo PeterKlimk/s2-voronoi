@@ -142,9 +142,9 @@ fn disabled_weld_cell_killing_points() -> Vec<TestPoint> {
     }
 
     let base = [-0.61, -0.27, 0.74];
-    let theta = 9.0e-8;
-    let phase = 3.0 * 0.071;
-    let ring = 8;
+    let theta = 3.0e-8;
+    let phase = 0.15;
+    let ring = 6;
     let mut points = vec![displaced(base, 0.0, 0.0)];
     for index in 0..ring {
         points.push(displaced(
