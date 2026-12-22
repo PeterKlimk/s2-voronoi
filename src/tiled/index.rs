@@ -258,6 +258,7 @@ impl Index {
             .into_par_iter()
             .map(|chunk| {
                 let (mut st, mut near, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut block, mut starts) = (usize::MAX, Vec::new());
                 let test = |a: usize, b: usize, pairs: &mut Vec<(u32, u32)>| {
                     let (i, j) = (self.site[a] as u32, self.site[b] as u32);
                     let (p, q) = (points[i as usize], points[j as usize]);
@@ -303,6 +304,14 @@ impl Index {
                         r: 0.0,
                     };
                     near.clear();
+                    // Sites of a block share the start of their searches.
+                    let b = a / (FAN * FAN * LEAF);
+                    if block != b {
+                        block = b;
+                        let before = (0, b * FAN * FAN);
+                        self.near_block(b, h, before, &mut st, &mut starts);
+                    }
+                    st.clone_from(&starts);
                     self.near(ball, h, (0, a / LEAF), usize::MAX, &mut st, &mut near);
                     for &leaf in &near {
                         let lo = leaf as usize * LEAF;
@@ -409,6 +418,7 @@ impl Index {
         best
     }
 
+    /// All nodes to start searching the whole tree from.
     fn roots(&self, stack: &mut Vec<(u32, u32)>) {
         stack.clear();
         let top = self.levels.len() - 1;
@@ -421,8 +431,52 @@ impl Index {
         stack.extend((lo..hi).map(|c| (l - 1, c as u32)));
     }
 
-    /// Collect leaves outside `own` that come within `h` of node `a`; false,
-    /// collecting nothing, if there are more than `limit`.
+    /// Nodes from which to search for leaves outside `own` that come within
+    /// `h` of anything in level 2 node `block`.
+    pub(super) fn near_block(
+        &self,
+        block: usize,
+        h: f64,
+        own: (usize, usize),
+        st: &mut Vec<(u32, u32)>,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        self.roots(st);
+        out.clear();
+        let Some(a) = self.levels.get(2).map(|l| l[block]) else {
+            out.append(st);
+            return;
+        };
+        while let Some((l, i)) = st.pop() {
+            if !self.comes_near(l, i, a, h, own) {
+                continue;
+            }
+            if l > 1 {
+                self.children(l, i, st);
+            } else {
+                out.push((l, i));
+            }
+        }
+    }
+
+    /// Whether node `i` of level `l` has leaves outside `own` and comes within
+    /// `h` of node `a`.
+    #[inline]
+    fn comes_near(&self, l: u32, i: u32, a: Node, h: f64, own: (usize, usize)) -> bool {
+        let span = FAN.pow(l);
+        let lo = i as usize * span;
+        if lo >= own.0 && lo + span <= own.1 {
+            return false;
+        }
+        let b = self.levels[l as usize][i as usize];
+        let reach = (a.r + b.r + h) * (1.0 + 1e-12);
+        let d = sub(a.c, b.c);
+        dot(d, d) <= reach * reach
+    }
+
+    /// Collect leaves outside `own` that come within `h` of node `a` and are
+    /// below the nodes in `st`; false, collecting nothing, if there are more
+    /// than `limit`.
     pub(super) fn near(
         &self,
         a: Node,
@@ -433,17 +487,8 @@ impl Index {
         out: &mut Vec<u32>,
     ) -> bool {
         let base = out.len();
-        self.roots(st);
         while let Some((l, i)) = st.pop() {
-            let span = FAN.pow(l);
-            let lo = i as usize * span;
-            if lo >= own.0 && lo + span <= own.1 {
-                continue;
-            }
-            let b = self.levels[l as usize][i as usize];
-            let reach = (a.r + b.r + h) * (1.0 + 1e-12);
-            let d = sub(a.c, b.c);
-            if dot(d, d) > reach * reach {
+            if !self.comes_near(l, i, a, h, own) {
                 continue;
             }
             if l > 0 {

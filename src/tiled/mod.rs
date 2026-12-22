@@ -223,19 +223,30 @@ fn build_tile(
         let mut load: Vec<(u32, u16)> = Vec::new();
         let mut margin = Vec::with_capacity(leaves.1 - leaves.0);
         // Most groups of leaves are deep inside the tile, which one query on
-        // their parent settles.
+        // their parent settles. Groups next to each other share the start of
+        // their searches.
+        let (mut block, mut near) = (usize::MAX, Vec::new());
         for group in leaves.0 / FAN..leaves.1.div_ceil(FAN) {
             let span = (group * FAN).max(leaves.0)..((group + 1) * FAN).min(leaves.1);
             let nodes = &ix.levels[0][span];
             let widest = nodes.iter().fold(0.0f64, |m, a| m.max(MARGIN * a.r));
             let parent = ix.levels.get(1).map(|l| l[group]);
+            if block != group / FAN {
+                block = group / FAN;
+                let nodes = ix.levels[0].chunks(FAN * FAN).nth(block).unwrap_or(&[]);
+                let widest = nodes.iter().fold(0.0f64, |m, a| m.max(MARGIN * a.r));
+                ix.near_block(block, widest, leaves, &mut st, &mut near);
+            }
             found.clear();
-            let settled = parent
-                .is_some_and(|p| ix.near(p, widest, leaves, MAX_GROUP_LOADS, &mut st, &mut found));
+            let settled = parent.is_some_and(|p| {
+                st.clone_from(&near);
+                ix.near(p, widest, leaves, MAX_GROUP_LOADS, &mut st, &mut found)
+            });
             for &a in nodes {
                 let m = MARGIN * a.r;
                 if !settled {
                     found.clear();
+                    st.clone_from(&near);
                     if !ix.near(a, m, leaves, MAX_LEAF_LOADS, &mut st, &mut found) {
                         margin.push(-1.0);
                         continue;
