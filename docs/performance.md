@@ -26,6 +26,29 @@ kernel mode together:
 Peak resident memory of a process that builds the 1M uniform diagram, input included, is 149 MB on
 one thread and 256 MB on 16 (old: 276 and 418 MB).
 
+### Welding pass, December 2026
+
+The tables above predate two changes, which leave the output bit for bit the same. Close pairs are
+now found through the cells of the sorting curve, with a tree search only for sites next to a cell
+border. Removing welded sites, which nearly every random input beyond about 2M points needs, is now
+parallel. Best times of alternating runs, again on a busy machine:
+
+| input | threads | before | after |
+|---|---:|---:|---:|
+| uniform 1M | 1 | 458 ms | 364 ms |
+| Fibonacci 1M | 1 | 449 ms | 346 ms |
+| Fibonacci 1M | 16 | 81 ms | 58 ms |
+| mega 1M | 16 | 135 ms | 96 ms |
+| uniform 4M | 16 | 520 ms | 282 ms |
+
+Retired instructions fell 28-29% on uniform and Fibonacci at 1M and 12% on mega. Uniform 1M on 16
+threads was too noisy to separate (74 and 75 ms), though its cycles fell 16%.
+
+Tried without gain: tiles of 20-45 thousand sites (up to 6% fewer instructions, slower on 16
+threads), smaller halo margins (more tree searches than they save), other insertion strides (within
+1%), and huge pages through `GLIBC_TUNABLES` (slower on 16 threads, inconsistent on one). An
+insertion creates 6.2 facets on average, close to the 6 expected of a random order.
+
 The cost is dominated by inserting points into the tiles' hulls. A tile's halo is work that a
 single hull would not do, and is what independence between threads costs.
 
