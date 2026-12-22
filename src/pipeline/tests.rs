@@ -370,3 +370,28 @@ fn unwelded_clusters_never_panic() {
     }
     assert!(valid > 500 && refused > 100, "{valid} {refused}");
 }
+
+/// Welding leaves points on one circle, which are then moved off it.
+#[test]
+fn rings_with_repeated_points_are_welded_and_perturbed() {
+    for (n, offset) in [(6, 0.0), (100, 0.0), (101, 1e-7), (1000, 0.0)] {
+        let mut points: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                Vec3::new(a.cos(), a.sin(), 0.0)
+            })
+            .collect();
+        let near = points[1] + Vec3::new(offset, 0.0, 0.0);
+        points.insert(4, near.normalize());
+        let output = compute_with_report(points.clone(), &VoronoiConfig::default()).unwrap();
+        assert!(output.report.validation.is_strictly_valid(), "{n}");
+        assert!(output.report.degenerate.perturbation_applied);
+        assert_eq!(output.report.preprocess.num_merged, 1, "{n}");
+        assert_eq!(output.diagram.canonical_cell_index(4), 1);
+        let unwelded = VoronoiConfig::default().with_preprocess_mode(PreprocessMode::Disabled);
+        if offset == 0.0 {
+            let error = compute(points, &unwelded).unwrap_err();
+            assert!(matches!(error, VoronoiError::DegenerateInput { .. }));
+        }
+    }
+}

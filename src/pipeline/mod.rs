@@ -136,7 +136,7 @@ fn positive_resolution_cover(
 }
 
 /// Takes `points` on success. On failure they stay, canonicalized if they were
-/// usable.
+/// usable, and with welded ones made equal if the rest lie on one circle.
 fn run_core_pipeline(
     points: &mut Vec<Vec3>,
     preprocess_mode: PreprocessMode,
@@ -183,7 +183,15 @@ fn run_core_pipeline(
         indices: mut cell_indices,
         corners,
         short,
-    } = built.map_err(|e| build_error(e, points, effective))?;
+    } = built.map_err(|e| {
+        if let (tiled::Error::Coplanar, Some(merge)) = (&e, &merge) {
+            // A retry must move welded generators together.
+            for &twin in merge.dropped() {
+                points[twin as usize] = points[merge.representative(twin) as usize];
+            }
+        }
+        build_error(e, points, effective, threshold.is_some())
+    })?;
     let mut cells = narrow_cells(cells)?;
     let vertices: Vec<Vec3> = bytemuck::cast_vec(vertices);
     tb.set_construction(t.elapsed());
@@ -320,7 +328,12 @@ fn narrow_cells(cells: Vec<(u32, u32)>) -> Result<Vec<VoronoiCell>, crate::Voron
         })
 }
 
-fn build_error(error: tiled::Error, points: &[Vec3], effective: usize) -> crate::VoronoiError {
+fn build_error(
+    error: tiled::Error,
+    points: &[Vec3],
+    effective: usize,
+    welded: bool,
+) -> crate::VoronoiError {
     use crate::VoronoiError as E;
     match error {
         tiled::Error::TooFew => E::InsufficientPoints(effective),
@@ -339,7 +352,9 @@ fn build_error(error: tiled::Error, points: &[Vec3], effective: usize) -> crate:
             ),
         },
         tiled::Error::Coincident => coincident_error(points),
-        tiled::Error::Coplanar if weld::count_duplicates(points) > 0 => coincident_error(points),
+        tiled::Error::Coplanar if !welded && weld::count_duplicates(points) > 0 => {
+            coincident_error(points)
+        }
         tiled::Error::Coplanar => E::UnsupportedGeometry {
             generator_index: 0,
             message: "all generators lie on one circle".into(),

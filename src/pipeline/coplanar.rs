@@ -24,7 +24,9 @@ pub(super) fn maybe_perturb_coplanar(
     }
     let class =
         classify_exact_affine_circle(points).or_else(|| classify_near_great_circle(points))?;
-    Some(perturb_coplanar_points(points, class.normal))
+    // Equal points move together, unless there are too few to spare any.
+    let together = !matches!(err, crate::VoronoiError::InsufficientPoints(_));
+    Some(perturb_coplanar_points(points, class.normal, together))
 }
 
 /// Certify affine coplanarity in the actual canonical f32 model. The seed
@@ -205,16 +207,22 @@ fn covers_great_circle(points: &[Vec3], normal: DVec3) -> bool {
     max_gap < std::f64::consts::PI
 }
 
-fn perturb_coplanar_points(points: &[Vec3], normal: DVec3) -> Vec<Vec3> {
+fn perturb_coplanar_points(points: &[Vec3], normal: DVec3, together: bool) -> Vec<Vec3> {
     // This is a realized robust-mode joggle, not a symbolic-only SoS epsilon.
     // The stored-f32 topology/validation path still sees near-antipodal pole
     // edges for microscopic offsets on exact great-circle fixtures; the named
     // scale is the already-tested small-jitter regime for these inputs.
     let scale = COPLANAR_PERTURBATION_SCALE;
+    let mut first = rustc_hash::FxHashMap::default();
     points
         .iter()
         .enumerate()
         .map(|(i, &p)| {
+            let i = if together {
+                *first.entry(p.to_array().map(f32::to_bits)).or_insert(i)
+            } else {
+                i
+            };
             let amp = scale * stable_signed_unit(i as u64);
             let q = (dvec(p) + normal * amp).normalize();
             Vec3::new(q.x as f32, q.y as f32, q.z as f32)

@@ -12,6 +12,9 @@ Initial release.
   gone. The old engine is the git tag `archive/knn-clipping-engine`; entries below that describe its
   internals are history.
 
+- Inputs that lie on one circle once repeated points are welded are perturbed like other such inputs,
+  instead of being refused.
+
 - Hardened the geometric certificates used by polar chart termination and the
   cube-grid kNN unseen bound; adversarial differential tests now check both
   against exhaustive reference calculations. Rank-2 failure classification is
