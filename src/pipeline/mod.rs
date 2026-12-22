@@ -190,14 +190,14 @@ fn run_core_pipeline(
 
     let t = Timer::start();
     let short: Vec<usize> = short.into_iter().map(|cell| cell as usize).collect();
-    let candidates =
-        output_resolution::collect_zero_edges_in_cells(&vertices, &cells, &cell_indices, &short)?;
+    let candidates = zero_edges(&vertices, &cells, &cell_indices, &short)?;
+    let touched = cells_at_edges(&candidates, &cells, &cell_indices, &short);
     let resolved = output_resolution::canonicalize_exact_zero_edges(
         &vertices,
         &mut cells,
         &mut cell_indices,
         candidates,
-        &short,
+        &touched,
     )?;
     let positive_resolution = match positive_chord_threshold {
         // Simplification requires every zero edge to be gone; the caller
@@ -248,6 +248,59 @@ fn run_core_pipeline(
         cell_killing_generators: resolved.cell_killing_generators,
         tb,
     })
+}
+
+/// Cells handled at a time when looking for zero-length edges.
+const SHORT_CHUNK: usize = 2048;
+
+/// The zero-length edges of the cells in `short`.
+fn zero_edges(
+    vertices: &[Vec3],
+    cells: &[VoronoiCell],
+    cell_indices: &[u32],
+    short: &[usize],
+) -> Result<Vec<(u32, u32)>, crate::VoronoiError> {
+    #[cfg(not(feature = "parallel"))]
+    use crate::serial::*;
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    let found = short
+        .par_chunks(SHORT_CHUNK)
+        .map(|short| {
+            output_resolution::collect_zero_edges_in_cells(vertices, cells, cell_indices, short)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut edges = found.concat();
+    edges.sort_unstable();
+    edges.dedup();
+    Ok(edges)
+}
+
+/// The cells in `short` that contain an end of one of `edges`.
+fn cells_at_edges(
+    edges: &[(u32, u32)],
+    cells: &[VoronoiCell],
+    cell_indices: &[u32],
+    short: &[usize],
+) -> Vec<usize> {
+    #[cfg(not(feature = "parallel"))]
+    use crate::serial::*;
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let ends: rustc_hash::FxHashSet<u32> = edges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let touches = |cell: &usize| {
+        let cell = &cells[*cell];
+        let span = cell.vertex_start()..cell.vertex_start() + cell.vertex_count();
+        cell_indices[span].iter().any(|v| ends.contains(v))
+    };
+    let found: Vec<Vec<usize>> = short
+        .par_chunks(SHORT_CHUNK)
+        .map(|short| short.iter().copied().filter(touches).collect())
+        .collect();
+    found.concat()
 }
 
 fn narrow_cells(cells: Vec<(u32, u32)>) -> Result<Vec<VoronoiCell>, crate::VoronoiError> {
