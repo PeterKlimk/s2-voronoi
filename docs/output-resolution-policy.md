@@ -323,64 +323,23 @@ With no positive threshold, the final column is not considered.
 The matrix describes requested behavior, not permission to perform an invalid local edit. Every
 accepted component must satisfy the topology and representation checks below.
 
-## Pipeline placement and repair consistency
-
-Resolution policy belongs after construction and repair:
+## Pipeline placement
 
 ```text
-construct -> reconcile -> Hull3d rebuild if required -> output-resolution policy -> validation
+construct -> output-resolution policy -> validation
 ```
 
-Hull3d reconstructs a Voronoi neighborhood. It must not run after output-resolution collapse and
-recreate an edge the policy intentionally removed. A failure of a collapse transaction is handled
-by the selected generator outcome, not by asking Hull3d to restore the pre-simplified geometry.
+Construction leaves nothing to repair, so this stage is terminal and sees every short edge. (The
+former clipping engine reconciled and rebuilt cells first; the git tag
+`archive/knn-clipping-engine` has that version of this section.)
 
-The final policy must apply globally, whether or not repair ran. Repair-local tolerance welding
-cannot be the only way a tiny edge is collapsed; otherwise an unrelated topology defect can change
-the resolution of the returned mesh.
+Construction computes vertices in f64 and reports every cell around both ends of an edge that may
+be no longer than the threshold (zero for the baseline) after rounding to f32. Those cells are then
+examined on the stored coordinates. The generator triple of each vertex recovers the complete
+neighbourhood of a component when a positive threshold is used.
 
-Repair uses distance for two related effects, which must still be classified before a merge
-component is committed:
-
-1. **Endpoint identity reconciliation:** two cells emitted nearby realizations of one intended
-   logical vertex. Repair may use its internal, diameter-bounded correspondence tolerance for this
-   operation. That tolerance need not equal a consumer's edge-collapse threshold.
-2. **Defect-local triangulation collapse:** a proposed union identifies consecutive vertices while
-   repairing an observed edge-agreement defect. A diameter-bounded positive diagonal is permitted
-   here when the transaction preserves every cell. This is the established tolerance policy for
-   degree-4+ generalized vertices; exact structured grids exercise it at O(n), where replacing it
-   wholesale with Hull3d is both unnecessary and nonlocal.
-
-This defect-local authorization is not a global consumer epsilon threshold. It runs only after a
-known topology disagreement, remains bounded by the reconciliation component diameter, and is
-accepted only when no cell is killed or folded. Applying the same positive threshold to a clean
-diagram remains the optional approximation policy. A cell-killing repair proposal escalates to
-Hull3d under `Preserve`; future `Error`/`Elide` modes must consult their generator outcome before
-commit.
-
-The existing fast-repair weld path must be audited and, where necessary, split along this boundary:
-
-- identity repair may establish the endpoint equivalence needed for edge agreement;
-- it must not silently eliminate a generator under `Preserve`;
-- every approximate merge must obey the repair diameter bound and generator outcome; a future
-  global positive threshold remains separately reported; and
-- clean construction records a widened necessary one-coordinate hint in one degree-local scan of
-  each final extracted f32 cell, then checks all three final assembled coordinates only for
-  flagged cells. Dedup certifies every representative substitution against the same cell-local
-  realization. With representative x drift bounded by `r`, the hot threshold is `t + 2r`, where
-  the implemented exact-zero baseline has `t = 0` and `r = 1e-6`. A bound violation switches to a
-  conservative full terminal scan. Reconciliation and accepted Hull3d rebuilding instead report the
-  complete cells whose final cycles changed; those cells are rescanned exactly after mutation.
-
-This makes clean-path exact-zero discovery exhaustive without imposing a whole-edge scan on the
-ordinary constructor. Generator-triplet vertex keys recover the complete incident neighborhood of
-a confirmed component after discovery. The certificate is deliberately one-coordinate: final
-chord length `<= t` implies final x-separation `<= t`, which is sufficient for the triangle-
-inequality argument while keeping the hot scan cheap. A future positive threshold should extend
-the same `t + 2r` rule rather than introduce an unrelated discovery tolerance.
-
-If later work introduces another repair after this stage, the resolution stage must run again
-after the final repair. The simpler design is to keep it terminal.
+If later work introduces another stage that changes topology, the resolution stage must run after
+it.
 
 ## Transaction requirements
 
@@ -405,17 +364,8 @@ only when the link and owner rotations agree. “The other owner of the zero edg
 geometrically justified generator representative and must not be selected merely because it owned
 the collapsed diagonal.
 
-The baseline implementation uses a cold transactional in-place rewrite of only affected cell
-spans. It builds sparse zero components and derives affected cells from the existing vertex keys;
-representative-drift violation or incomplete provenance falls back to a full terminal scan.
-Reconciliation and Hull3d rebuilding pay only for an exact scan of their changed-cell footprints. Component
-construction, link checks, rollback state, and cold transaction telemetry stay off the
-no-candidate path.
-
-When built with `telemetry`, `TELEMETRY_KV` exposes whether discovery used the certified sparse hint or
-the exhaustive drift fallback, reconciliation/repair cells scanned locally, and hint-cell,
-candidate, and detected-edge counts. These fields are campaign diagnostics rather than public
-resolution policy. The default non-telemetry implementation compiles the setter to an inlined no-op.
+The baseline implementation uses a cold transactional in-place rewrite of only affected cell spans.
+Component construction, link checks and rollback state stay off the no-candidate path.
 
 ## Reporting and consumer contract
 

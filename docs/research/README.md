@@ -5,6 +5,9 @@ an implementation queue and are excluded from the published crate. Promote actio
 [`../work-log.md`](../work-log.md); user-facing benchmark guidance remains
 [`../performance.md`](../performance.md).
 
+These notes were written for the clipping engine, kept in the git tag
+`archive/knn-clipping-engine`.
+
 - `algorithmic-performance-ideas.md`: larger algorithm and scheduling catalogue.
 - `memory-layout-ideas.md`: representation and memory-traffic catalogue.
 - `constraint-batch-pipeline-idea.md`: selected-neighbor batch pipeline design.

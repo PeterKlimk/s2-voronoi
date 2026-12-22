@@ -2,7 +2,7 @@
 
 **Status:** active
 
-**Last reorganized:** 2026-07-21
+**Last reorganized:** 2026-12-22
 
 This is the authoritative list of unfinished correctness, robustness, and design work. Historical
 investigations stay in [`audit-triage.md`](internal/audit-triage.md); design rationale stays in the
@@ -13,25 +13,17 @@ either be moved here or treated as stale.
 
 ## Current state
 
-- The July 2026 correctness and safety audit is closed. AUD-001 through AUD-017 have no open
-  correctness or policy finding under the documented production contract.
-- The production promise is a construction-certified, edge-agreeing, Euler-valid spherical mesh
-  or a defined error. It is not exact combinatorial equality with one ideal normalized-site model.
-- Exact stored-zero edges are detected after final topology mutation and safely contracted when doing so does
-  not remove an effective generator cell.
-- Every current post-assembly mutator reports a complete changed-cell footprint for terminal
-  exact-zero scanning; only globally uncertified representative drift forces global discovery.
-- Full validation now counts canonical cells with fewer than three exact stored positions; generic
-  `SphericalCellMesh` validation rejects them. This is intentionally validation/report-path work,
-  not an ordinary construction pass.
-- Qhull and the legacy P5 shadow path have been retired.
+- The tiled hull (`src/tiled/`) replaced the kNN clipping engine in December 2026. The old engine is
+  the git tag `archive/knn-clipping-engine`. Entries below that mention clipping, live dedup,
+  reconciliation, local rebuilding, the packed kNN or telemetry are records of that engine.
+- The output contract is unchanged: a consistent, Euler-valid spherical mesh or a defined error. It
+  now follows from the construction instead of detection and repair.
+- `LocalRebuildMode`, `LocalRebuildStatus` and the residual fields of `ComputeReport` are inert and
+  kept for source compatibility. Removing them is an open API decision (ENGINE-001).
 - Full strict validation remains available for testing and campaigns without burdening the default
-  fast path.
+  path.
 
-There is no active P0/P1 correctness defect. Construction-certificate differential maintenance
-remains ongoing. The weld-radius/whole-cell bound attempt is complete: it identified a metric
-margin gap, added explicit validation telemetry, and retained the default weld as empirical
-prevention rather than an overclaimed proof.
+There is no active P0/P1 correctness defect.
 
 ## Triage vocabulary
 
@@ -54,14 +46,16 @@ prevention rather than an overclaimed proof.
 
 | ID | Priority | Status | Next gate |
 |---|---:|---|---|
-| WORK-002 | P2 | Ongoing | Exercise after construction/reconciliation/rebuild changes |
+| ENGINE-001 | P2 | Decision | Remove the inert local-rebuild and residual API, or keep it |
+| ENGINE-002 | P3 | Ready | Bound stored-vertex error against the weld radius (see WELD-001) |
+| WORK-002 | P2 | Closed | Certificates retired with the clipping engine |
 | POINT-001 | P2 | Completed | Checked `SpherePoint`, audited storage rule, and packed views landed |
 | POINT-002 | P2 | Completed | Closure-based zero-intermediate ingest landed without direct-path regression |
 | POINT-003 | P1 | Completed | Locator query validation and normalized ranking/certification landed |
 | WELD-001 | P2 | Completed | Metric proof gap classified; validation telemetry retained |
 | QUAL-001 | P2 | Completed | Reopen only for a new invariant/consumer or changed codegen evidence |
 | RES-002 | P2 | Completed | Reopen only for a new simplification contract or regression |
-| PERF-001 | P3 | Backburner | Obtain motivating workload and crossover data |
+| PERF-001 | P3 | Closed | Mechanism retired with the clipping engine |
 | PERF-002 | P3 | Completed | Reopen only for a materially different kernel mechanism or workload |
 | PERF-003 | P3 | Completed | Reopen only for a separately designed multi-query resident kernel |
 | RESEARCH-001 | P3 | Backburner | Expand the production combinatorics contract |
@@ -123,6 +117,24 @@ prevention rather than an overclaimed proof.
   no-default-feature checks, doctests, and focused Valgrind Memcheck passed. Clippy completed with
   the repository's existing warnings. The Mac and Linux performance evidence is recorded in
   [`point-api-plan.md`](internal/point-api-plan.md#stage-1--apply-the-representation-decision-and-remove-the-final-point-conversion).
+
+## Engine follow-ups
+
+### ENGINE-001 — Inert compatibility API
+
+- **Priority:** P2
+- **Status:** Decision
+- `LocalRebuildMode`, `VoronoiConfig::with_local_rebuild_mode`, `ComputeReport::local_rebuild`,
+  `assembly_edge_mismatch_count`, `residual_unpaired_edges` and two hidden fields never report
+  anything. The crate is unreleased, so they can go whenever breaking source is acceptable.
+
+### ENGINE-002 — Weld radius against stored-vertex error
+
+- **Priority:** P3
+- **Status:** Ready
+- WELD-001 did not close because reconciliation could move a vertex by up to 1e-6. Nothing moves
+  vertices any more except rounding to f32, so a proof that the default weld radius keeps every cell
+  may now go through.
 
 ## Ongoing work
 

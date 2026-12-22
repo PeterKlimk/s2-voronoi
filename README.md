@@ -2,11 +2,10 @@
 
 Fast spherical Voronoi diagrams on the unit sphere.
 
-Most spherical Voronoi code goes through a global 3D convex hull and slows down past tens
-of thousands of points. This crate builds each cell independently by clipping half-spaces of
-nearby points — the construction usually seen on the GPU — and stitches the per-cell results into
-one shared, validated graph on the CPU. Per-point cost is near constant, so the gap to hull-based
-code grows with n: ~330ms for 1M points multithreaded on a Ryzen 3600.
+The crate computes the convex hull of the generators, which is their Delaunay triangulation, in
+independent tiles, and reads the Voronoi diagram off it. Exact predicates make the tiles agree, so
+nothing has to be stitched or repaired afterwards. One million points take roughly 80 ms on 16
+cores and half a second on one.
 
 Status: pre-release (0.1). The API is not yet stable. Stable Rust, MSRV 1.88.
 
@@ -131,7 +130,7 @@ Smaller inputs and single-threaded pools stay serial.
   deterministic, cell-preserving batch.
 
 Configuration is through `compute_with(points, VoronoiConfig)`; `compute_with_report` additionally
-returns what was welded, perturbed, reconciled, or locally rebuilt. The `_by` variants provide the same behavior for
+returns what was welded, perturbed, or contracted. The `_by` variants provide the same behavior for
 closure-based ingest. Defaults handle coincident and degenerate inputs;
 `CellKillingPolicy::Error` is available when a consumer requires exact stored-zero resolution to
 fail rather than preserve an unrepresentable generator cell. Consumers that instead accept removal
@@ -145,47 +144,31 @@ complex rather than a Voronoi diagram of the retained sites. See
 
 ## How it works
 
-Each cell is the intersection of half-spaces, one per neighbor, bounded by the bisector between
-the generator and that neighbor. Candidates stream nearest-first from a spatial grid; the
-"security radius" certificate stops the stream once no unseen point can reach the current polygon
-(typically after clipping ~6-7 neighbors, independent of n). On the sphere a gnomonic projection
-turns great circles into straight lines, so cell construction is 2D convex-polygon clipping.
+On the sphere, a facet of the convex hull of the generators is a Delaunay triangle, and its outward
+normal is a Voronoi vertex. The generators are sorted along a space-filling curve and cut into tiles.
+Each tile hulls its own generators plus a halo of nearby ones, then certifies every facet it needs
+against all generators, inserting any that were missed. Predicates are exact and ties are broken by
+generator index, so neighbouring tiles find identical facets and share vertices by key.
+[docs/architecture.md](docs/architecture.md) has the full description.
 
-The per-cell construction follows Ray et al., *Meshless Voronoi on the GPU* (2018); other recent
-CPU implementations of that construction (e.g. [vortex](https://github.com/philipclaude/vortex))
-emit independent per-cell polygons. The part this crate adds is stitching the independently-built
-cells into one consistent graph: vertices are identified combinatorially (by the triple of
-generators that meet there, never by position) and deduplicated shard-locally with no global
-lock. [docs/architecture.md](docs/architecture.md) has the full description.
+An earlier version clipped each cell separately, following Ray et al., *Meshless Voronoi on the GPU*
+(2018), and stitched the cells into one graph. That engine is kept in the git tag
+`archive/knn-clipping-engine`.
 
 ## Correctness
 
-The fast success path certifies the properties graphical consumers need: every shared edge agrees
-exactly in multiplicity and orientation, low-incidence defects are rejected or locally rebuilt,
-and the spherical Euler characteristic holds. Full strict validation (including connectivity and broader
-representation diagnostics) remains available through `validation::validate`, is included in
-`compute_with_report`, and can gate plain `compute` with `VORONOI_MESH_VERIFY=1`; it is not imposed
-as a second global edge sort on every production build. These checks are fuzz-tested at
-multi-million point counts.
+Every shared edge agrees in multiplicity and orientation and the spherical Euler characteristic
+holds, by construction. Full strict validation is available through `validation::validate`, is
+included in `compute_with_report`, and can gate plain `compute` with `VORONOI_MESH_VERIFY=1`.
 
-Geometry is accurate to floating-point working precision, not an unqualified “exact Voronoi”
-claim: inputs are canonicalized, different robust/fallback policies can resolve ambiguity-scale
-features, and output vertices are stored as f32. Near-coincident generators are welded,
-degenerate great-circle inputs are perturbed, and rare topology defects are reconciled or locally
-rebuilt, all by default and all reported.
-[docs/correctness.md](docs/correctness.md) states the guarantees and limits precisely.
+The topology is that of the canonicalized f32 generators projected onto the sphere; vertices are
+rounded to f32 when stored. Near-coincident generators are welded and inputs on one circle are
+perturbed, by default, and both are reported. [docs/correctness.md](docs/correctness.md) states the
+guarantees and limits precisely.
 
 ## Performance
 
-Multithreaded on a Ryzen 3600 (6 cores), uniform input:
-
-| n  | time |
-|----|------|
-| 1M | ~330ms |
-| 2M | ~720ms |
-
-Single-threaded, ~1.8s at 1M. Per-build peak memory is roughly 0.65 KB/point.
-[docs/performance.md](docs/performance.md) covers benchmarking and reproduction.
+[docs/performance.md](docs/performance.md) has reference numbers and covers benchmarking.
 
 Applications that repeatedly build similarly sized diagrams can explicitly retain construction
 scratch between calls:
@@ -202,7 +185,7 @@ workspace.clear(); // release retained scratch when the batch is finished
 ```
 
 The workspace does not change results or require platform-specific allocator settings. It retains
-memory proportional to the point count and active worker count, so ordinary `compute` remains the
+memory proportional to the point count plus a buffer per worker, so ordinary `compute` remains the
 better one-shot API.
 
 ## Supported Cargo features
@@ -212,8 +195,7 @@ better one-shot API.
 - `serde`: `Serialize`/checked `Deserialize` for diagram types; invalid stored sphere points are
   rejected rather than silently normalized.
 
-Other Cargo features (`timing`, `telemetry`, `microbench`, `manual_probes`,
-`simd_scalar`, and `tools`) are internal repository instrumentation, comparison, benchmark,
+Other Cargo features (`timing`, `manual_probes`, and `tools`) are internal repository instrumentation, comparison, benchmark,
 or probe hooks. They are not semver-covered API. See [performance.md](docs/performance.md) for the
 supported benchmark workflows.
 

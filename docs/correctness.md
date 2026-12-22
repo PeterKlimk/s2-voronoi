@@ -6,34 +6,31 @@ of what f32 can represent.
 ## The guarantee
 
 For finite, unit-normalized input within representation capacity, `compute` either returns a
-defined error or a **construction-certified, edge-agreeing spherical mesh**:
+defined error or a **consistent spherical mesh**:
 
 - every edge is shared by exactly two cells, with opposite orientation
-- no detected low-incidence or post-reconciliation edge defect survives
 - Euler characteristic `V - E + F = 2`
 - representation invariants required by the safe accessors hold
 
-Edge agreement is certified by the construction bookkeeping rather than by rebuilding and sorting
-all output edges. Within a bin, every forwarded check must be consumed exactly once and endpoint
-identity must match in reverse order. Across bins, sorted equal-key runs must contain exactly one
-record from each side. Any recorded defect enters reconciliation; its post-pass checks exact
-multiplicity and orientation over the touched region. The existing incidence pass also supplies
-`V` and the live half-edge count, making the Euler check effectively free.
+This follows from the construction rather than from a check afterwards. Every facet is certified
+against all generators with predicates that are exact and break ties by generator index, so all
+tiles compute parts of the same triangulation (see [`architecture.md`](architecture.md)).
 
-This is the production contract graphical consumers depend on: cracks, overused boundaries, and
-orientation disagreement fails loudly or is reconciled/locally rebuilt. `validation::validate`
-is the stronger diagnostic contract. It additionally checks connectivity, duplicate
-faces/vertices, antipodal edges, and
-other global representation properties. `compute_with_report` runs it unconditionally;
-`VORONOI_MESH_VERIFY=1` enables it as a return gate for plain `compute`. Robustness campaigns and
-tests use that gate, but ordinary production does not pay for its second global edge sort.
+`validation::validate` checks the result independently, including connectivity, duplicate faces and
+vertices, and antipodal edges. `compute_with_report` runs it unconditionally;
+`VORONOI_MESH_VERIFY=1` enables it as a return gate for plain `compute`. Campaigns and tests use
+that gate; ordinary production does not pay for it.
 
-Geometry is a separate, softer matter. Vertex positions are accurate to floating-point working
-precision — inputs are canonicalized f32 directions, clipping uses f64, and vertices are stored as
-f32. “The exact Voronoi diagram” is ambiguous without first choosing whether the mathematical sites
-are the incoming f32 vectors, their canonicalized rounded vectors, or ideal renormalizations of
-those vectors, plus one policy for exact predicate ties. The current pipeline does not claim exact
-positions, exact combinatorics for one unified site model, or a global backward-error witness.
+**Which sites.** The diagram is that of the directions of the canonicalized f32 generators, that is,
+of the generators projected exactly onto the unit sphere. A stored f32 vector is about 1e-7 off
+unit length, and measuring from it instead gives a slightly different diagram: a difference that
+only shows where generators are about that close. The projection is evaluated in f64, so where four
+generators are within f64 rounding of one circle, the choice between the two triangulations follows
+the rounded positions.
+
+**Positions.** Vertices are computed in f64 and stored as f32. The topology is decided before that
+rounding, so a cell or edge smaller than the f32 spacing can be right as a graph and still have
+coinciding or slightly disordered stored corners.
 
 Stored spherical directions use the checked `SpherePoint` representation. Each value has finite
 components and an f64-evaluated squared norm within `2 * f32::EPSILON` of one, produced by
@@ -43,16 +40,11 @@ off-sphere values rather than renormalizing them. The packed `#[repr(transparent
 layout and zero-copy xyz views do not imply that a Rust slice is itself a stable C ABI container or
 that every GPU uniform/storage layout accepts a 12-byte stride.
 
-The numerical certificate assumes the conventional behavior of supported floating-point targets:
-IEEE-754 binary32/binary64 round-to-nearest arithmetic without flushing relevant subnormal values,
-correctly rounded basic operations, and `f64::sqrt`/`sin_cos` accurate to within one ulp. Rust does
-not specify a useful worst-case transcendental error bound, so this is an explicit platform premise
-rather than a language-level theorem. The grid, clipping, and unseen-neighbor error budgets are
-derived under that premise and retain outward reserves for the supported default SIMD and
-`simd_scalar` paths.
+The predicates assume IEEE-754 binary64 round-to-nearest arithmetic without flushing relevant
+subnormal values, and a correctly rounded `f64::sqrt`.
 
 Features near the resolution floor (epsilon-length edges, vertices from near-cocircular generators)
-require an explicit output policy. After reconciliation and optional local rebuilding, the current
+require an explicit output policy. After construction, the
 baseline deterministically contracts maximal components of distinct vertex IDs with exactly equal
 stored f32 coordinates when the local
 quotient leaves every effective cell representable and structurally valid. It preserves and
@@ -68,9 +60,9 @@ that instead accepts generator removal can consume a successful `ComputeOutput` 
 `input -> Option<cell>` provenance. It does not inherit Voronoi locator, Delaunay, or Lloyd claims.
 
 `compute_simplified` and `compute_simplified_with` are the opt-in approximation surfaces for
-positive edges. Their unit-sphere chord threshold is known before construction. The existing hot
-cell scan records a conservative hint; after repair and exact-zero resolution, stored-f32
-coordinates promoted to f64 confirm the terminal candidates inclusively. Candidates are considered
+positive edges. Their unit-sphere chord threshold is known before construction. Construction
+reports the cells around edges shorter than it; after exact-zero resolution, stored-f32 coordinates
+promoted to f64 confirm the candidates inclusively. Candidates are considered
 once in deterministic length/key order and form components only while a triangle-inequality radius
 bound keeps every retired source vertex within epsilon of its retained representative. One
 cell-preserving affected-cell batch is locally certified and then strictly validated. Positive
@@ -78,22 +70,9 @@ edges exposed by that batch are reported rather than recursively simplified. The
 `SphericalCellMesh` is valid, but its retained boundaries are not promised to remain Voronoi
 bisectors.
 
-Clean construction performs one degree-local necessary-coordinate scan after each cell's final f32
-extraction, then checks complete final assembled positions only for flagged cells. The hot scan
-flags local x-separations through `2 * 1e-6` (plus one threshold ULP). Dedup simultaneously
-certifies, in f64 over the stored f32 values, that every selected representative's x coordinate is
-within `1e-6` of that cell-local realization. By the triangle inequality, a final exact-zero edge
-must then have been flagged. If any in-shard or deferred/off-shard substitution exceeds the bound,
-the terminal stage performs an exhaustive scan instead.
-
-Post-assembly topology mutation is localized rather than treated as a global invalidation.
-Reconciliation reports every cell covered by an accepted merge or collinear drop; an accepted
-Hull3d rebuild reports every spliced generator cell. The terminal stage scans those final cell
-cycles exactly and combines the results with rechecked construction-hint neighborhoods. A cycle
-rewrite cannot create an edge in an untouched cycle, and Hull3d only appends vertices referenced
-by its spliced cells. A future mutator that changes an existing vertex position must instead report
-every cell incident to that vertex. Only representative-drift failure or incomplete provenance
-requires a whole-diagram discovery scan.
+Construction reports every cell around both ends of an edge that may be that short, using the f64
+vertex positions with an allowance for rounding. Only those cells are examined, so inputs without
+short edges pay almost nothing.
 
 Full validation counts canonical cells with fewer than three exact stored positions. Under
 `Preserve` this remains representation telemetry, not a topology defect: a combinatorially coherent
@@ -102,59 +81,32 @@ with no adjacent zero edge. This check is deliberately part of full validation r
 ordinary construction path; report-bearing computation already runs it, while callers of plain
 `compute` can request it explicitly with `validation::validate`.
 
-Complete representative coverage depends on the live-dedup ownership lifecycle. A canonical
-generator-triplet `VertexKey` determines the owner bin. Reuse inside that shard is checked while
-the cell is emitted. Every off-shard realization retains its local position in a deferred slot;
-overflow resolution patches those slots before the deferred check, so an already-resolved slot is
-compared with its final representative. If no owner-side record resolved the key, the first
-fallback realization becomes the representative and every later realization with the same key is
-checked against it. A malformed key, conflicting slot, or incomplete edge pairing produces an
-unresolved record; if the resulting provenance cannot localize discovery, the terminal stage
-selects the whole-diagram scan. Concatenating the shards does not subsequently change positions.
-
-Existing generator-triplet keys identify every cell incident to a confirmed component, so
-classification and the quotient certificate remain local after discovery. `compute_with_report`
-and testing subsequently apply the full strict validator. `OutputResolutionReport` records
-detected, contracted, declined, and remaining exact-zero features; validation's independent
-`zero_length_edges` count remains a representation note rather than a topology failure. The
-same construction scan can record a conservatively widened cell hint when an explicit positive
-threshold is supplied before construction; ordinary computation retains the exact-only path.
-
-Reconciliation collapses a positional equivalence component only when its full diameter over
-stored vertices is at most `RECONCILE_DEGENERATE_LEN_EPS`; pairwise chains cannot extend that
-bound. Reconciliation may also collapse a positive but bounded triangulation diagonal for an
-observed topology defect; exact degree-4+ grids require this established tolerance policy. The
-transaction rejects a result that would kill or fold a cell and seeds that component for a
-Hull3d rebuild. This defect-local reconciliation is distinct from applying a consumer epsilon
-threshold to a clean diagram. The `Error` generator outcome and explicit exact-zero cell-mesh
-`Elide` conversion are implemented. Optional positive-threshold simplification uses the separate
-construction-aware APIs described above.
+`OutputResolutionReport` records detected, contracted, declined, and remaining exact-zero features;
+validation's independent `zero_length_edges` count remains a representation note rather than a
+topology failure.
 
 ## Coincident generators (welding)
 
 Generators closer than a fixed radius (~1.4e-6 chord) are **welded** into one cell before
 construction; the radius is derived from f32 rounding with a measured safety margin (~8x over the
-worst adversarial construction). Welded inputs share a canonical cell, exposed through
+worst adversarial construction). The margin was measured on the former clipping engine. Welded
+inputs share a canonical cell, exposed through
 `weld_map()`.
 
-Welding is required for graph validity, not just input hygiene: three or more mutually-near
-generators otherwise enclose a micro-cell that gets clipped to nothing, leaving the surrounding
-cells with unpaired edges. It is on by default (`PreprocessMode::Weld`). Uniform random f32 data
-contains sub-radius pairs by birthday statistics around the low millions of points, so welded
-output is normal at scale, not exceptional. Callers who certify their own separation can disable
-it (`PreprocessMode::Disabled`); `MergeWithin(r)` sets an explicit radius.
+Construction itself needs far less separation: without welding, exact duplicates are a
+`DegenerateInput` error, and so can be generators within about 1e-8 of each other, over which the
+sphere is flat in f64. Close generators are welded because their cells can round to nothing in f32.
+Uniform random f32 data contains sub-radius pairs by birthday statistics around the low millions of
+points, so welded output is normal at scale, not exceptional. Callers who certify their own
+separation can disable welding (`PreprocessMode::Disabled`); `MergeWithin(r)` sets an explicit
+radius.
 
-Welding and the cell-killing output policy are different controls but not unrelated geometric
-axes. If surviving effective generators have minimum geodesic separation `alpha`, each exact
-Voronoi cell contains the cap of radius `alpha / 2` around its generator. A weld radius that
-dominates the complete construction-and-storage error budget should therefore prevent whole-cell
-collapse. The current radius has strong empirical margin, but a composed bound covering input
-canonicalization, clipping, reconciliation/local-rebuild displacement, and f32 output storage does
-not close at the current constants. Full validation therefore exposes stored-cell collapse
-explicitly rather than
-promoting the radius to a proof. `Preserve`/`Error`/explicit exact-zero `Elide` remains the policy
-surface even under default welding. This argument does not rule out non-cell-killing zero edges
-from cocircular generators; safe exact-zero edge canonicalization remains necessary.
+Welding and the cell-killing output policy are related. If the surviving generators have minimum
+geodesic separation `alpha`, each exact cell contains the cap of radius `alpha / 2` around its
+generator, so a weld radius that dominates the rounding error of the stored vertices prevents a
+whole cell from collapsing. The default radius (about 1.35e-6) has a large margin over f32 rounding
+(about 6e-8 per component), but no composed bound has been written down, so validation still reports
+collapsed cells. Welding does not rule out zero-length edges between nearly cocircular generators.
 
 Precisely, welding forms a graph whose edges satisfy
 `computed_f32_distance_squared < computed_f32_radius_squared`. Exact computed equality is not an
@@ -174,17 +126,6 @@ retains support for nominal full great circles whose f32 canonicalization preven
 certificate. The returned diagram is a nearby full-dimensional one and the report records that
 perturbation. `DegenerateMode::Strict` returns a clean error instead.
 
-## Reconciliation and local rebuilding
-
-The fast clipper is nearly always edge-agreeing. In rare near-degenerate regions, two cells can
-disagree on an epsilon-scale combinatorial decision and leave a topology defect. Reconciliation
-first applies bounded identity and cell-cycle corrections. If a residual or rejected component
-remains, `LocalRebuildMode::Hull3d` (the default) rebuilds the implicated neighborhood as one
-normalized local 3D hull and accepts the result only if the whole diagram then validates;
-otherwise the computation fails loudly rather than return a known-bad graph. The guarantee is
-**edge-agreeing mesh or error**; exact graph equality with one ideal Voronoi construction in
-adversarial tie regimes is not a symbolic promise.
-
 ## Near-semicircle derived geometry
 
 Legitimate Voronoi edges may approach pi when the generators lie in a common hemisphere. Endpoint
@@ -201,15 +142,13 @@ pairs, and `lloyd_step` batches all affected cells into one such scan.
 
 A call resolves to one of:
 
-- **Success** — an edge-agreeing, Euler-valid diagram. With welding, the returned diagram keeps one
+- **Success** — a consistent diagram. With welding, the returned diagram keeps one
   cell per input while twins alias their canonical boundary. Dense solved-space cells remain
   available allocation-free through `SphericalVoronoi::iter_effective_cells`.
-- **Defined error** — `UnsupportedGeometry` (a proven model limit, e.g. a cell reaching the
-  generator hemisphere boundary), `RepresentationLimit` (storage/index capacity), `DegenerateInput`
-  (sub-weld coincidence, naming the offending generators), `CellEliminationRequired` (the selected
+- **Defined error** — `UnsupportedGeometry` (all generators on one circle, in strict mode), `RepresentationLimit` (storage/index capacity), `DegenerateInput`
+  (repeated generators without welding, or too many pairs to weld), `CellEliminationRequired` (the selected
   output policy cannot remove zero geometry without deleting named generator cells), or
-  `ComputationFailed` (a terminal state not yet given a narrower class, including a surviving
-  residual unpaired edge). These fail cleanly, without panic.
+  `ComputationFailed` (an internal inconsistency). These fail cleanly, without panic.
 - **Panic** — reserved for internal invariant violations that indicate a bug, not an input class.
 
 ## Not promised
