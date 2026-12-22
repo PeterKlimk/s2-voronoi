@@ -63,6 +63,14 @@ threads), smaller halo margins (more tree searches than they save), other insert
 1%), and huge pages through `GLIBC_TUNABLES` (slower on 16 threads, inconsistent on one). An
 insertion creates 6.2 facets on average, close to the 6 expected of a random order.
 
+Tried without gain: divide and conquer (Guibas-Stolfi merges along the Hilbert cuts, same exact
+predicates and ties) instead of insertion within a tile. The prototype gave the same triangulations
+but took 17% more instructions and 18-24% more cycles on uniform and Fibonacci, and 50% and 44% more
+on mega. Per site it computes about 7 planes and 20 side tests, where insertion computes 8 planes
+and does about as many tests. The merging alone was roughly 12% cheaper than inserting. Reading out
+cost about twice as much, partly because insertion leaves every facet's plane behind; with an equally
+good read-out it would at best break even.
+
 The cost is dominated by inserting points into the tiles' hulls. A tile's halo is work that a
 single hull would not do, and is what independence between threads costs.
 
