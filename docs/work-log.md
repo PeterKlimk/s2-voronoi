@@ -48,6 +48,7 @@ There is no active P0/P1 correctness defect.
 |---|---:|---|---|
 | ENGINE-001 | P2 | Decision | Remove the inert local-rebuild and residual API, or keep it |
 | ENGINE-002 | P3 | Ready | Bound stored-vertex error against the weld radius (see WELD-001) |
+| ENGINE-003 | P2 | Ready | Construction is quadratic in the degree of a site |
 | WORK-002 | P2 | Closed | Certificates retired with the clipping engine |
 | POINT-001 | P2 | Completed | Checked `SpherePoint`, audited storage rule, and packed views landed |
 | POINT-002 | P2 | Completed | Closure-based zero-intermediate ingest landed without direct-path regression |
@@ -135,6 +136,14 @@ There is no active P0/P1 correctness defect.
 - WELD-001 did not close because reconciliation could move a vertex by up to 1e-6. Nothing moves
   vertices any more except rounding to f32, so a proof that the default weld radius keeps every cell
   may now go through.
+
+### ENGINE-003 — Sites with very many neighbors
+
+- **Priority:** P2
+- **Status:** Ready
+- `n` equally spaced points on a great circle and one at its pole take about 1 s for 2,500 points,
+  5 s for 5,000 and 21 s for 10,000 on one thread: quadratic in the number of neighbors of the pole.
+  Longitude-latitude grids that include a pole meet this on their first ring.
 
 ## Ongoing work
 
