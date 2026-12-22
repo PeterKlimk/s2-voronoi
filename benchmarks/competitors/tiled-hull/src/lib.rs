@@ -615,6 +615,11 @@ fn build_tile(
             return Err("sites do not surround the origin".into());
         }
     }
+    // Rounding can put a site strictly inside the hull of others within about
+    // 1e-8 of it.
+    if start.contains(&u32::MAX) {
+        return Err(coincident());
+    }
     // Number facets as the loops first reach them, so that neighbours end up
     // close together in the output.
     for &h0 in start.iter() {
