@@ -44,6 +44,20 @@ parallel. Best times of alternating runs, again on a busy machine:
 Retired instructions fell 28-29% on uniform and Fibonacci at 1M and 12% on mega. Uniform 1M on 16
 threads was too noisy to separate (74 and 75 ms), though its cycles fell 16%.
 
+### Read-out pass, December 2026
+
+Again with identical output. Reading a finished tile now touches one cache line per facet instead of
+three arrays, the facet error bound is simpler, and searches of the site tree by nearby sites share
+their first steps. Change over the welding pass, in user mode, medians of 7-8 alternating pairs:
+
+| 1M points | instructions | cycles, 1 thread | cycles, 16 threads |
+|---|---:|---:|---:|
+| uniform | -12% | -18% | -14% |
+| Fibonacci | -13% | -20% | -17% |
+| mega | -17% | -19% | -16% |
+
+An `f64::max` that ignores NaN saves another 3% of instructions but no cycles.
+
 Tried without gain: tiles of 20-45 thousand sites (up to 6% fewer instructions, slower on 16
 threads), smaller halo margins (more tree searches than they save), other insertion strides (within
 1%), and huge pages through `GLIBC_TUNABLES` (slower on 16 threads, inconsistent on one). An
@@ -99,8 +113,8 @@ point path exists for throughput-sensitive repeated queries.
 
 ## Building for speed
 
-Run benchmarks in release. `RUSTFLAGS="-C target-cpu=native"` may help; its effect on the current
-engine has not been measured.
+Run benchmarks in release. `RUSTFLAGS="-C target-cpu=native"` is hardly worth it: AVX2 saves 0-3% of
+cycles on a Zen 3 processor, and choosing it at run time saved nothing measurable.
 
 ## Running the benchmarks
 
