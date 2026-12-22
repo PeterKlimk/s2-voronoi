@@ -459,6 +459,30 @@ impl Index {
         true
     }
 
+    /// The sites on the plane of facet `t`, if that passes through the origin
+    /// and no site is outside it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rim(&self, hull: &Hull, t: &Tri) -> Option<Vec<u32>> {
+        let [a, b, c] = t.v.map(|v| hull.p[v as usize]);
+        if side(a, b, c, [0.0; 3]) != 0.0 {
+            return None;
+        }
+        let mut rim = Vec::new();
+        for (g, &q) in self.pos.iter().enumerate() {
+            if t.violation(q).is_some() {
+                let s = side(a, b, c, q);
+                if s > 0.0 {
+                    return None;
+                }
+                if s == 0.0 {
+                    rim.push(g as u32);
+                }
+            }
+        }
+        Some(rim)
+    }
+
     /// The site farthest outside facet `t`, if any site sees it. Sites in
     /// `own` leaves are already in the hull and cannot see it.
     pub(super) fn violator(

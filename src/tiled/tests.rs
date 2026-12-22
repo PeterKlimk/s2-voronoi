@@ -248,6 +248,43 @@ fn hemispheres_and_caps() {
     }
 }
 
+/// Many sites exactly on a great circle with one side empty. The facets between
+/// them lie in a plane through the origin, where radial tie-breaking decides
+/// nothing, a walk has no direction, and all of them share one empty cap.
+#[test]
+fn rims_of_hemispheres_agree_across_tiles() {
+    let circle = |n: usize, z: f64| {
+        (0..n).map(move |i| {
+            let (s, c) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
+            let r = (1.0 - z * z).sqrt();
+            [r * c, r * s, z]
+        })
+    };
+    let pole = [[0.0, 0.0, 1.0]];
+    let ring: Vec<D3> = circle(20_000, 0.0).chain(pole).collect();
+    let grid: Vec<D3> = (0..100)
+        .flat_map(|j| circle(200, (j as f64 / 200.0 * std::f64::consts::PI).sin()))
+        .chain(pole)
+        .collect();
+    let inside = random(14_000, 9)
+        .into_iter()
+        .map(|p| [p[0] as f64, p[1] as f64, p[2].abs() as f64]);
+    let cloud: Vec<D3> = circle(6_000, 0.0).chain(inside).collect();
+    let half = 0.5f64.sqrt();
+    // Into the planes z = 0, x = 0 and x = y, which f32 can represent.
+    let turns: [fn(D3, f64) -> D3; 3] = [
+        |p, _| p,
+        |p, _| [-p[2], p[0], p[1]],
+        |p, h| [h * p[0] + p[2], h * p[0] - p[2], p[1]],
+    ];
+    for sites in [ring, grid, cloud] {
+        for turn in turns {
+            let sites: Vec<_> = sites.iter().map(|&p| unit32(turn(p, half))).collect();
+            check(&sites);
+        }
+    }
+}
+
 /// Pairs, triples and chains near each other, across leaves and cube faces.
 fn clumped(n: usize, gap: f64) -> Vec<[f32; 3]> {
     let mut v = random(n, 11);

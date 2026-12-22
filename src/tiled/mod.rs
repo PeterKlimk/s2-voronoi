@@ -24,7 +24,7 @@ pub(crate) use index::Out;
 use index::{Index, FAN, LEAF};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -286,6 +286,8 @@ fn build_tile(
         let mine = |v: u32| (v as usize) < own;
         let mut todo: Vec<u32> = Vec::new();
         let mut next = 0u32;
+        // Sites on great circles with an empty side, all of them in the hull.
+        let mut rims: Vec<HashSet<u32>> = Vec::new();
         loop {
             let t = match todo.pop() {
                 Some(t) => t,
@@ -309,6 +311,27 @@ fn build_tile(
             let nn = dot(tri.n, tri.n);
             if tri.d > 0.0 && m * nn >= 4.0 * (nn - tri.d * tri.d) + 1e-14 * nn {
                 continue;
+            }
+            // All facets between the sites of a rim have the same empty cap, a
+            // hemisphere. Checking each against every site takes far too long.
+            if tri.d.abs() <= tri.err {
+                let ids = tri.v.map(|v| h.gid[v as usize]);
+                if rims.iter().any(|r| ids.iter().all(|g| r.contains(g))) {
+                    continue;
+                }
+                if let Some(rim) = ix.rim(h, tri) {
+                    let loaded: HashSet<u32> = h.gid.iter().copied().collect();
+                    for &g in rim.iter().filter(|g| !loaded.contains(g)) {
+                        let i = push(h, g as usize);
+                        if !h.insert(i, None) {
+                            return Err(Error::Coincident);
+                        }
+                        todo.extend_from_slice(&h.fresh);
+                    }
+                    rims.push(rim.into_iter().collect());
+                    todo.push(t);
+                    continue;
+                }
             }
             if let Some(g) = ix.violator(h, tri, leaves, &mut st) {
                 let i = push(h, g as usize);

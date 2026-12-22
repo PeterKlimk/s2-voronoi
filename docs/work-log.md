@@ -48,7 +48,8 @@ There is no active P0/P1 correctness defect.
 |---|---:|---|---|
 | ENGINE-001 | P2 | Decision | Remove the inert local-rebuild and residual API, or keep it |
 | ENGINE-002 | P3 | Ready | Bound stored-vertex error against the weld radius (see WELD-001) |
-| ENGINE-003 | P2 | Ready | Construction is quadratic in the degree of a site |
+| ENGINE-003 | P2 | Completed | Rims of hemispheres no longer fail or take quadratic time |
+| ENGINE-004 | P3 | Ready | Certification is quadratic for very many nearly cocircular sites |
 | WORK-002 | P2 | Closed | Certificates retired with the clipping engine |
 | POINT-001 | P2 | Completed | Checked `SpherePoint`, audited storage rule, and packed views landed |
 | POINT-002 | P2 | Completed | Closure-based zero-intermediate ingest landed without direct-path regression |
@@ -137,13 +138,27 @@ There is no active P0/P1 correctness defect.
   vertices any more except rounding to f32, so a proof that the default weld radius keeps every cell
   may now go through.
 
-### ENGINE-003 — Sites with very many neighbors
+### ENGINE-003 — Rims of hemispheres
 
 - **Priority:** P2
+- **Status:** Completed
+- Sites exactly on a great circle with one side empty have facets in a plane through the origin.
+  Radial tie-breaking did not decide those, so inputs of several tiles could fail with "tiles
+  disagree on a facet", such as a longitude-latitude grid of a hemisphere with its equator. Such
+  ties are now broken by moving sites away from a point inside the hull.
+- Those facets also gave point location no direction, so each insertion scanned every facet, and
+  each was certified against every site. A ring of 10,000 sites and its pole took 14 s. This was
+  first recorded here as a cost of sites with many neighbors, which it is not.
+
+### ENGINE-004 — Very many nearly cocircular sites
+
+- **Priority:** P3
 - **Status:** Ready
-- `n` equally spaced points on a great circle and one at its pole take about 1 s for 2,500 points,
-  5 s for 5,000 and 21 s for 10,000 on one thread: quadratic in the number of neighbors of the pole.
-  Longitude-latitude grids that include a pole meet this on their first ring.
+- With several tiles, each facet of a large empty cap is searched against all sites near its
+  border. 60,000 sites on a small circle and one at its pole take about 2 s on one thread. No cell
+  may have more than 65,535 vertices, which bounds this.
+- That limit is checked before edges of length zero are removed. More than 65,535 sites exactly on
+  the rim of a hemisphere are refused for it, though the final cells are small.
 
 ## Ongoing work
 

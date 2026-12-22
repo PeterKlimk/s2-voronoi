@@ -16,6 +16,9 @@ Initial release.
   fraction of the time. Results are the same, except that `lloyd_step` and `cell_centroid` can
   differ in the last f32 digit. The `VORONOI_MESH_VERIFY_TRACE` knob is gone.
 
+- Hemispheres with many sites exactly on their rim no longer fail with "tiles disagree on a facet",
+  nor take quadratic time.
+
 - Inputs that lie on one circle once repeated points are welded are perturbed like other such inputs,
   instead of being refused.
 

@@ -127,8 +127,10 @@ impl Tri {
     }
 
     /// Exact sign, with ties broken by moving points radially outward by
-    /// symbolic amounts that decrease with global id. The rule depends only on
-    /// the four sites, so every tile resolves a cocircular set identically.
+    /// symbolic amounts that decrease with global id. That decides nothing for
+    /// sites on a great circle, which are moved outward from a point inside the
+    /// hull instead. The rule depends only on the four sites and the empty side
+    /// of their circle, so every tile resolves a cocircular set identically.
     #[cold]
     #[inline(never)]
     fn sees_exact(&self, p: &[D3], gid: &[u32], q: D3, g: u32) -> bool {
@@ -140,18 +142,32 @@ impl Tri {
         let ids = self.v.map(|i| gid[(i & !DEAD) as usize]);
         let mut order = [(ids[0], 0), (ids[1], 1), (ids[2], 2), (g, 3)];
         order.sort_unstable();
+        let mut centre = [0.0; 3];
+        if side(c[0], c[1], c[2], centre) == 0.0 {
+            // Some axis leaves the plane, on the inside in one direction.
+            for k in 0..3 {
+                let mut x = [0.0; 3];
+                x[k] = 1.0;
+                let s = side(c[0], c[1], c[2], x);
+                if s != 0.0 {
+                    x[k] = -s.signum();
+                    centre = x;
+                    break;
+                }
+            }
+        }
         for (_, k) in order {
             if k == 3 {
-                // Outward is away from the facet's inside only if the origin
+                // Outward is away from the facet's inside only if the centre
                 // is on that side.
-                let d = -side(c[0], c[1], c[2], [0.0; 3]);
+                let d = -side(c[0], c[1], c[2], centre);
                 if d != 0.0 {
                     return d > 0.0;
                 }
                 continue;
             }
             // Raising vertex k moves the plane at q by its barycentric weight.
-            let w = -side(q, c[(k + 1) % 3], c[(k + 2) % 3], [0.0; 3]);
+            let w = -side(q, c[(k + 1) % 3], c[(k + 2) % 3], centre);
             if w != 0.0 {
                 return w < 0.0;
             }
