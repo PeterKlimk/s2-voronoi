@@ -18,54 +18,13 @@
 
 use glam::DVec3;
 
+use crate::incidence::{chunks, split, Faces, Incidence};
 use crate::policy::REFERENCE_AXIS_COMPONENT_SWITCH_F64;
-use crate::SphericalVoronoi;
-
-/// CSR incidence: for each vertex, the canonical cells whose boundary uses
-/// it. Twin cells alias canonical storage, so they are skipped to avoid
-/// double-counting.
-fn incidence_from_cells<'a>(
-    num_vertices: usize,
-    num_cells: usize,
-    weld_map: Option<&[u32]>,
-    mut cell: impl FnMut(usize) -> &'a [u32],
-) -> (Vec<u32>, Vec<u32>) {
-    let is_canonical = |i: usize| weld_map.is_none_or(|m| m[i] as usize == i);
-    let mut counts = vec![0u32; num_vertices + 1];
-    for i in 0..num_cells {
-        if !is_canonical(i) {
-            continue;
-        }
-        for &v in cell(i) {
-            counts[v as usize + 1] += 1;
-        }
-    }
-    for k in 1..counts.len() {
-        counts[k] += counts[k - 1];
-    }
-    let offsets = counts.clone();
-    let mut incident = vec![0u32; *offsets.last().unwrap() as usize];
-    let mut cursor = offsets.clone();
-    for i in 0..num_cells {
-        if !is_canonical(i) {
-            continue;
-        }
-        for &v in cell(i) {
-            let c = &mut cursor[v as usize];
-            incident[*c as usize] = i as u32;
-            *c += 1;
-        }
-    }
-    (offsets, incident)
-}
-
-/// Fan-triangulate one vertex's incident cells, already sorted CCW around
-/// the vertex.
-fn emit_fan(sorted: &[u32], out: &mut Vec<[u32; 3]>) {
-    for k in 1..sorted.len() - 1 {
-        out.push([sorted[0], sorted[k], sorted[k + 1]]);
-    }
-}
+#[cfg(not(feature = "parallel"))]
+use crate::serial::*;
+use crate::{SpherePoint, SphericalVoronoi};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 impl SphericalVoronoi {
     /// The Delaunay triangulation of the (canonical) generators: one
@@ -81,37 +40,75 @@ impl SphericalVoronoi {
     /// adds fan diagonals as deterministic tie-breaking edges; those diagonals
     /// are not Voronoi boundary adjacencies.
     pub fn delaunay_triangles(&self) -> Vec<[u32; 3]> {
-        let (offsets, incident) = incidence_from_cells(
-            self.num_vertices(),
+        let indices = self.cell_indices_raw();
+        let faces = Faces::new(
             self.num_cells(),
-            self.weld_map(),
-            |i| self.cell(i).vertex_indices,
+            indices.len(),
+            |i| (self.cell_start(i), self.cell(i).len() as u16),
+            |i| self.canonical_cell_index(i) == i,
         );
+        let corners = Incidence::new(&faces, indices, self.num_vertices())
+            .expect("cells only refer to existing vertices");
+        // In face order, which is close to vertex order.
+        let generators: Vec<DVec3> = (0..faces.len() as u32)
+            .into_par_iter()
+            .map(|face| dvec(self.generator(faces.cell(face) as usize)))
+            .collect();
 
-        let mut triangles = Vec::with_capacity(self.num_vertices());
-        let mut ring: Vec<(f64, u32)> = Vec::new();
-        for v in 0..self.num_vertices() {
-            let cells = &incident[offsets[v] as usize..offsets[v + 1] as usize];
-            if cells.len() < 3 {
-                continue;
-            }
-            let p = self.vertex(v);
-            let p = DVec3::new(p.x() as f64, p.y() as f64, p.z() as f64);
-            // Tangent basis at the vertex; generators sorted CCW around the
-            // outward normal are CCW viewed from outside.
-            let e1 = p.cross(reference_axis(p)).normalize();
-            let e2 = p.cross(e1);
-            ring.clear();
-            for &c in cells {
-                let g = self.generator(c as usize);
-                let g = DVec3::new(g.x() as f64, g.y() as f64, g.z() as f64);
-                ring.push((g.dot(e2).atan2(g.dot(e1)), c));
-            }
-            ring.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let sorted: Vec<u32> = ring.iter().map(|&(_, c)| c).collect();
-            emit_fan(&sorted, &mut triangles);
-        }
+        let vertices: Vec<_> = chunks(self.num_vertices()).collect();
+        let sizes: Vec<usize> = vertices
+            .par_iter()
+            .map(|chunk| {
+                let fan = |v| corners.at(v).len().saturating_sub(2);
+                chunk.clone().map(fan).sum()
+            })
+            .collect();
+        let mut triangles = vec![[0; 3]; sizes.iter().sum()];
+        split(&mut triangles, sizes.into_iter())
+            .into_par_iter()
+            .zip(vertices)
+            .for_each(|(out, chunk)| {
+                let mut out = out.iter_mut();
+                let mut ring: Vec<(f64, u32)> = Vec::new();
+                for v in chunk {
+                    let corners = corners.at(v);
+                    if corners.len() < 3 {
+                        continue;
+                    }
+                    let p = dvec(self.vertex(v));
+                    // Tangent basis at the vertex; generators sorted CCW around
+                    // the outward normal are CCW viewed from outside.
+                    let e1 = p.cross(reference_axis(p));
+                    let e2 = p.cross(e1);
+                    ring.clear();
+                    ring.extend(corners.iter().map(|c| {
+                        let g = generators[c.face as usize];
+                        (turn(g.dot(e1), g.dot(e2)), faces.cell(c.face))
+                    }));
+                    ring.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    // A fan around the first.
+                    for (w, out) in ring[1..].windows(2).zip(&mut out) {
+                        *out = [ring[0].1, w[0].1, w[1].1];
+                    }
+                }
+            });
         triangles
+    }
+}
+
+#[inline]
+fn dvec(p: SpherePoint) -> DVec3 {
+    DVec3::new(p.x() as f64, p.y() as f64, p.z() as f64)
+}
+
+/// Increases with the direction of `(x, y)` from -pi to pi, as `atan2` does.
+#[inline]
+fn turn(x: f64, y: f64) -> f64 {
+    let t = 1.0 - x / (x.abs() + y.abs());
+    if y < 0.0 {
+        -t
+    } else {
+        t
     }
 }
 
@@ -126,35 +123,36 @@ fn reference_axis(p: DVec3) -> DVec3 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeSet;
 
+    /// The corners of a cube have a degree-four vertex over each side.
     #[test]
-    fn degree_four_fan_adds_a_non_adjacency_diagonal() {
-        let ring = [0, 1, 2, 3];
-        let adjacency_edges: BTreeSet<(u32, u32)> =
-            [(0, 1), (1, 2), (2, 3), (0, 3)].into_iter().collect();
-        let mut triangles = Vec::new();
-        emit_fan(&ring, &mut triangles);
-
-        let triangle_edges: BTreeSet<(u32, u32)> = triangles
+    fn degree_four_fans_add_a_non_adjacency_diagonal() {
+        let s = 1.0f32 / 3.0f32.sqrt();
+        let sign = |i: usize, axis: usize| if i >> axis & 1 == 0 { s } else { -s };
+        let points: Vec<[f32; 3]> = (0..8)
+            .map(|i| [sign(i, 0), sign(i, 1), sign(i, 2)])
+            .collect();
+        let diagram = crate::compute(&points).unwrap();
+        let triangles = diagram.delaunay_triangles();
+        assert_eq!(triangles.len(), 12);
+        let edges: BTreeSet<(u32, u32)> = triangles
             .iter()
-            .flat_map(|triangle| {
-                (0..3).map(|i| {
-                    let a = triangle[i];
-                    let b = triangle[(i + 1) % 3];
-                    (a.min(b), a.max(b))
-                })
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        let adjacency = diagram.build_adjacency();
+        let neighbors: BTreeSet<(u32, u32)> = (0..8u32)
+            .flat_map(|a| {
+                let of = adjacency.neighbors_of(a as usize).iter();
+                of.map(move |&b| (a.min(b), a.max(b))).collect::<Vec<_>>()
             })
             .collect();
-
-        assert!(adjacency_edges.is_subset(&triangle_edges));
-        assert_eq!(
-            triangle_edges
-                .difference(&adjacency_edges)
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![(0, 2)]
-        );
+        assert_eq!(neighbors.len(), 12);
+        assert!(neighbors.is_subset(&edges));
+        // One diagonal per side.
+        let diagonals = edges.difference(&neighbors);
+        assert!(diagonals.clone().all(|&(a, b)| (a ^ b).count_ones() == 2));
+        assert_eq!(diagonals.count(), 6);
     }
 }

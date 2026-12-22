@@ -259,6 +259,7 @@ impl SphericalCellMesh {
     pub fn build_adjacency(&self) -> CellAdjacency {
         crate::adjacency::build_adjacency_from_parts(
             self.num_cells(),
+            self.num_vertices(),
             |cell| {
                 let data = self.cells[cell];
                 (data.start, data.len)

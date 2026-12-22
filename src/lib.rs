@@ -74,6 +74,7 @@ mod delaunay;
 mod diagram;
 mod embedding;
 mod error;
+mod incidence;
 mod measures;
 mod pipeline;
 pub(crate) mod policy;

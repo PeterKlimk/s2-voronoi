@@ -20,7 +20,8 @@ use crate::serial as rayon;
 use crate::serial::*;
 use geom::*;
 use hull::Hull;
-use index::{Index, Out, FAN, LEAF};
+pub(crate) use index::Out;
+use index::{Index, FAN, LEAF};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::collections::HashMap;

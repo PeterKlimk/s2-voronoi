@@ -86,6 +86,7 @@ src/
 ├── diagram.rs                     # SphericalVoronoi storage
 ├── cell_layout.rs                 # Internal live cell-span view
 ├── cell_mesh.rs                   # Explicitly simplified S2 cell meshes + provenance
+├── incidence.rs                   # Cells at each vertex, behind the derived views
 ├── adjacency.rs                   # Generator adjacency derived from diagram/cell mesh
 ├── delaunay.rs                    # Dual triangulation views
 ├── validation.rs                  # Topology/consistency checks

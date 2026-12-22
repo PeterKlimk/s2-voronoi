@@ -22,13 +22,13 @@ const MAX_CELL_SCAN: usize = 32;
 const CROWD: usize = 6;
 
 /// Shared output pointer; tiles write disjoint index ranges.
-pub(super) struct Out<T>(pub(super) *mut T);
+pub(crate) struct Out<T>(pub(crate) *mut T);
 unsafe impl<T: Send> Sync for Out<T> {}
 impl<T> Out<T> {
     /// # Safety
     /// `i` must be in bounds, and written by nobody else.
     #[inline]
-    pub(super) unsafe fn put(&self, i: usize, v: T) {
+    pub(crate) unsafe fn put(&self, i: usize, v: T) {
         self.0.add(i).write(v)
     }
 }
