@@ -56,6 +56,18 @@ their first steps. Change over the welding pass, in user mode, medians of 7-8 al
 | Fibonacci | -13% | -20% | -17% |
 | mega | -17% | -19% | -16% |
 
+### Prefetching, December 2026
+
+The assembly of the hot loops showed the read-out waiting for facets: a tile has 2.5 MB of them, in an
+order the processor cannot guess but the code knows. Fetching them ahead takes 30-40% off the
+read-out, and fetching input points ahead takes 15-40% off gathering them in curve order. Those
+figures compare samples in these loops with samples in unchanged code of the same run. Whole builds
+of 1M points take about 2% fewer cycles on one thread, and on 16 threads 9% (uniform) and 5%
+(Fibonacci), though that machine was busy and the last two are rough.
+
+Fetching the cell table ahead of its scattered writes, and keeping the lists of an insertion in
+registers instead of `Vec`s, made no measurable difference.
+
 An `f64::max` that ignores NaN saves another 3% of instructions but no cycles.
 
 Tried without gain: tiles of 20-45 thousand sites (up to 6% fewer instructions, slower on 16

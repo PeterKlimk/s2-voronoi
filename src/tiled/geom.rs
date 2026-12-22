@@ -65,6 +65,19 @@ pub(super) unsafe fn at<T>(s: &[T], i: u32) -> &T {
     s.get_unchecked(i as usize)
 }
 
+/// Ask for `s[i]` to be brought into the cache.
+#[inline(always)]
+pub(super) fn prefetch<T>(s: &[T], i: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if i < s.len() {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        // SAFETY: in bounds, and a prefetch has no effect but on speed.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(s.as_ptr().add(i).cast()) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (s, i);
+}
+
 /// Hull facet. `n` is its outward normal, so `n / |n|` is the Voronoi vertex.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]

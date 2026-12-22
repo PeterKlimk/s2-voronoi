@@ -49,6 +49,9 @@ const TILE_SITES: usize = 15_000;
 /// Mid-sized inputs use up to 16 smaller tiles so that they still spread out.
 const MIN_TILE_SITES: usize = 5_000;
 const MAX_TILES: usize = 256;
+/// How many sites ahead the read-out fetches a facet, and its neighbours.
+const FAR: usize = 16;
+const NEAR: usize = 8;
 /// Loaded margin around a leaf, in leaf radii.
 const MARGIN: f64 = 1.0;
 /// A leaf needing more foreign leaves than this is left to the BVH search.
@@ -385,7 +388,17 @@ fn build_tile(
     // close together in the output.
     let Hull { tri, gid, .. } = h;
     let input = |v: u32| ix.site[gid[v as usize] as usize] as u32;
-    for &h0 in start.iter() {
+    for (j, &h0) in start.iter().enumerate() {
+        // The processor cannot guess which facets come next. Fetch one of a
+        // later site's facets, and once that is here, its neighbours.
+        if let Some(&e) = start.get(j + FAR) {
+            prefetch(tri, (e >> 2) as usize);
+        }
+        if let Some(&e) = start.get(j + NEAR) {
+            for a in tri[(e >> 2) as usize].a {
+                prefetch(tri, (a >> 2) as usize);
+            }
+        }
         let first = tile.loops.len();
         let mut e = h0;
         // The loop's last facet comes before its first.

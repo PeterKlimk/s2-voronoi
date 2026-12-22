@@ -21,6 +21,9 @@ const MAX_CELL_SCAN: usize = 32;
 /// Finer cells are used where this many later sites share one.
 const CROWD: usize = 6;
 
+/// How many sites ahead to fetch input points.
+const AHEAD: usize = 24;
+
 /// Shared output pointer; tiles write disjoint index ranges.
 pub(crate) struct Out<T>(pub(crate) *mut T);
 unsafe impl<T: Send> Sync for Out<T> {}
@@ -165,6 +168,9 @@ impl Index {
                 b.sort_unstable()
             }
             for (j, &k) in b.iter().enumerate() {
+                if let Some(&k) = b.get(j + AHEAD) {
+                    prefetch(points, k as u32 as usize);
+                }
                 // SAFETY: buckets are disjoint and cover 0..n.
                 unsafe { pp.put(first + j, unit(points[k as u32 as usize])) };
             }
