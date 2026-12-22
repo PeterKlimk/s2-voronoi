@@ -103,7 +103,36 @@ impl Tri {
         self.d = dot(n, x);
         // u = 2^-53. |dn|_1 <= 24u|e||f| and |q - x|_inf <= 2; the two dots
         // and the subtraction add <= 7u|n|_1. Constants are rounded up.
-        self.err = 7.2e-15 * e.m * f.m + 1.2e-15 * (n[0].abs() + n[1].abs() + n[2].abs());
+        self.err = 1.45e-14 * e.m * f.m;
+    }
+
+    /// Slot of a finished facet that has none yet.
+    pub(super) const NO_SLOT: u32 = u32::MAX;
+
+    /// Replace the plane by the Voronoi vertex and an empty output slot. Tiles
+    /// sharing the facet may round the vertex a little differently.
+    #[inline]
+    pub(super) fn finish(&mut self) {
+        let s = 1.0 / dot(self.n, self.n).sqrt();
+        self.n = self.n.map(|x| (x * s) as f32 as f64);
+        self.set_slot(Self::NO_SLOT);
+    }
+
+    /// Vertex of a finished facet.
+    #[inline]
+    pub(super) fn vertex(&self) -> [f32; 3] {
+        self.n.map(|x| x as f32)
+    }
+
+    /// Output slot of a finished facet.
+    #[inline]
+    pub(super) fn slot(&self) -> u32 {
+        self.d.to_bits() as u32
+    }
+
+    #[inline]
+    pub(super) fn set_slot(&mut self, slot: u32) {
+        self.d = f64::from_bits(slot as u64);
     }
 
     /// Whether point `q` (global id `g`) lies strictly outside this facet.

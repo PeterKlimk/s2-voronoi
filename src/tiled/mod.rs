@@ -137,12 +137,11 @@ struct Summary {
 #[derive(Default)]
 struct Scratch {
     hull: Hull,
-    slot: Vec<u32>,
     start: Vec<u32>,
 }
 
-fn key(h: &Hull, t: &Tri) -> (FacetKey, u32) {
-    let mut g = t.v.map(|v| h.gid[v as usize]);
+fn key(gid: &[u32], t: &Tri) -> (FacetKey, u32) {
+    let mut g = t.v.map(|v| gid[v as usize]);
     g.sort_unstable();
     (((g[0] as u64) << 32 | g[1] as u64, g[2] as u64), g[0])
 }
@@ -158,7 +157,7 @@ fn build_tile(
 ) -> Result<Summary, Error> {
     let (base, end) = (starts[b], starts[b + 1]);
     let own = end - base;
-    let Scratch { hull, slot, start } = scratch;
+    let Scratch { hull, start } = scratch;
     let h = hull;
     h.clear();
     h.p.reserve(own + own / 3 + 2048);
@@ -354,16 +353,17 @@ fn build_tile(
     tile.vertices.reserve(2 * own + 1024);
     tile.loops.reserve(6 * own + 1024);
     tile.lens.reserve(own);
-    slot.clear();
-    slot.resize(h.tri.len(), u32::MAX);
     start.clear();
     start.resize(own, u32::MAX);
-    for (i, t) in h.tri.iter().enumerate() {
+    // The planes are not needed any more. The loops visit facets in no order
+    // that suits the cache, so put all they read in the facet itself.
+    for (i, t) in h.tri.iter_mut().enumerate() {
         for e in 0..3 {
             if mine(t.v[e]) {
                 start[t.v[e] as usize] = (4 * i + e) as u32;
             }
         }
+        t.finish();
     }
     // Rounding can put a site strictly inside the hull of others within about
     // 1e-8 of it.
@@ -372,63 +372,52 @@ fn build_tile(
     }
     // Number facets as the loops first reach them, so that neighbours end up
     // close together in the output.
-    let point = |t: &Tri| {
-        let s = 1.0 / dot(t.n, t.n).sqrt();
-        t.n.map(|x| (x * s) as f32)
-    };
-    let input = |v: u32| ix.site[h.gid[v as usize] as usize] as u32;
-    let mut check = |a: ([f32; 3], usize), b: ([f32; 3], usize)| {
-        if (0..3).all(|k| (a.0[k] - b.0[k]).abs() < limit) {
-            let ends = h.tri[a.1].v.iter().chain(&h.tri[b.1].v);
-            summary.short.extend(ends.map(|&v| input(v)));
-        }
-    };
+    let Hull { tri, gid, .. } = h;
+    let input = |v: u32| ix.site[gid[v as usize] as usize] as u32;
     for &h0 in start.iter() {
         let first = tile.loops.len();
         let mut e = h0;
-        let (mut first_end, mut last) = (None, None);
+        // The loop's last facet comes before its first.
+        let mut last = tri[(h0 >> 2) as usize].a[(h0 & 3) as usize] >> 2;
+        let mut last_x = tri[last as usize].vertex();
         loop {
-            let i = (e >> 2) as usize;
-            let t = &h.tri[i];
-            if slot[i] == u32::MAX {
-                slot[i] = tile.vertices.len() as u32;
+            let i = e >> 2;
+            let t = &mut tri[i as usize];
+            let x = t.vertex();
+            if (0..3).all(|k| (x[k] - last_x[k]).abs() < limit) {
+                let ends = [t.v, tri[last as usize].v];
+                summary
+                    .short
+                    .extend(ends.as_flattened().iter().map(|&v| input(v)));
+            }
+            (last, last_x) = (i, x);
+            let t = &mut tri[i as usize];
+            if t.slot() == Tri::NO_SLOT {
+                let mut slot = tile.vertices.len() as u32;
                 let mut owned = true;
                 if !t.v.iter().all(|&v| mine(v)) {
-                    let (id, min) = key(h, t);
+                    let (id, min) = key(gid, t);
                     owned = min as usize >= base;
                     if owned {
-                        summary.shared.insert(id, slot[i]);
+                        summary.shared.insert(id, slot);
                     } else {
-                        slot[i] = FOREIGN | tile.foreign.len() as u32;
+                        slot = FOREIGN | tile.foreign.len() as u32;
                         tile.foreign.push((id, min));
                     }
                 }
                 if owned {
-                    tile.vertices.push(point(t));
+                    tile.vertices.push(x);
                     if want_corners {
                         tile.corners.push(t.v.map(input));
                     }
                 }
+                t.set_slot(slot);
             }
-            tile.loops.push(slot[i]);
-            // Another tile may round a shared vertex a little differently.
-            let x = if slot[i] & FOREIGN == 0 {
-                tile.vertices[slot[i] as usize]
-            } else {
-                point(t)
-            };
-            if let Some(last) = last {
-                check(last, (x, i));
-            }
-            first_end.get_or_insert((x, i));
-            last = Some((x, i));
+            tile.loops.push(t.slot());
             e = t.a[((e & 3) as usize + 2) % 3];
             if e == h0 {
                 break;
             }
-        }
-        if let (Some(a), Some(b)) = (first_end, last) {
-            check(b, a);
         }
         tile.lens.push((tile.loops.len() - first) as u32);
     }
