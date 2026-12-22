@@ -135,8 +135,10 @@ fn positive_resolution_cover(
     })
 }
 
+/// Takes `points` on success. On failure they stay, canonicalized if they were
+/// usable.
 fn run_core_pipeline(
-    mut points: Vec<Vec3>,
+    points: &mut Vec<Vec3>,
     preprocess_mode: PreprocessMode,
     positive_chord_threshold: Option<f32>,
     workspace: &mut tiled::Workspace,
@@ -144,12 +146,12 @@ fn run_core_pipeline(
     let mut tb = TimingBuilder::new();
     let t = Timer::start();
     validate_generator_capacity(points.len())?;
-    validate_and_canonicalize_unit_points(&mut points)?;
+    validate_and_canonicalize_unit_points(points)?;
     validate_preprocess_mode(preprocess_mode)?;
     tb.set_input_validation(t.elapsed());
 
     let t = Timer::start();
-    let sites: &[[f32; 3]] = bytemuck::cast_slice(&points);
+    let sites: &[[f32; 3]] = bytemuck::cast_slice(points);
     let threshold = match preprocess_mode {
         PreprocessMode::Disabled => None,
         PreprocessMode::Weld => Some(crate::tolerances::weld_radius()),
@@ -157,10 +159,10 @@ fn run_core_pipeline(
     };
     let mut merge = None;
     let mut resolve = |pairs: &[(u32, u32)]| {
-        let (result, kept) = weld::merge_result_from_pairs(sites.len(), pairs);
-        let renumbered = result.original_to_effective.clone();
+        let result = MergeResult::from_pairs(pairs);
+        let dropped = result.dropped().to_vec();
         merge = Some(result);
-        (kept, renumbered)
+        dropped
     };
     let options = tiled::Options {
         merge: threshold.map(|threshold| tiled::Merge {
@@ -172,14 +174,16 @@ fn run_core_pipeline(
         corners: positive_chord_threshold.is_some(),
     };
     let built = tiled::compute(workspace, sites, options);
-    let effective = merge.as_ref().map_or(points.len(), |m| m.effective_points);
+    let effective = merge
+        .as_ref()
+        .map_or(points.len(), |m| points.len() - m.dropped().len());
     let tiled::Diagram {
         vertices,
         cells,
         indices: mut cell_indices,
         corners,
         short,
-    } = built.map_err(|e| build_error(e, &points, effective))?;
+    } = built.map_err(|e| build_error(e, points, effective))?;
     let mut cells = narrow_cells(cells)?;
     let vertices: Vec<Vec3> = bytemuck::cast_vec(vertices);
     tb.set_construction(t.elapsed());
@@ -233,7 +237,7 @@ fn run_core_pipeline(
         num_merged: points.len() - effective,
     };
     Ok(PipelineState {
-        points,
+        points: std::mem::take(points),
         merge,
         preprocess_report,
         vertices,
@@ -321,16 +325,11 @@ fn enforce_cell_killing_policy(
     }
 
     let generator_indices = if let Some(merge) = &state.merge {
-        merge
-            .original_to_effective
-            .iter()
-            .enumerate()
-            .filter_map(|(original, &effective)| {
-                state
-                    .cell_killing_generators
-                    .binary_search(&(effective as usize))
-                    .is_ok()
-                    .then_some(original)
+        (0..state.points.len())
+            .filter(|&original| {
+                let effective = merge.effective(original as u32) as usize;
+                let killed = &state.cell_killing_generators;
+                killed.binary_search(&effective).is_ok()
             })
             .collect()
     } else {
@@ -381,22 +380,21 @@ impl PipelineState {
 /// Run `attempt` once and — when the config opts into
 /// `DegenerateMode::PerturbCoplanar` — retry a certified affine-circle or
 /// conservatively detected full-great-circle failure once on perturbed points.
-/// `attempt` receives `perturbation_applied`.
+/// `attempt` receives `perturbation_applied`, and leaves the points in place
+/// when construction fails.
 fn with_coplanar_perturb_retry<T>(
-    points: Vec<Vec3>,
+    mut points: Vec<Vec3>,
     degenerate_mode: DegenerateMode,
-    mut attempt: impl FnMut(Vec<Vec3>, bool) -> Result<T, crate::VoronoiError>,
+    mut attempt: impl FnMut(&mut Vec<Vec3>, bool) -> Result<T, crate::VoronoiError>,
 ) -> Result<T, crate::VoronoiError> {
-    if !matches!(degenerate_mode, DegenerateMode::PerturbCoplanar) {
-        return attempt(points, false);
-    }
-
-    match attempt(points.clone(), false) {
-        Ok(value) => Ok(value),
-        Err(err) => match maybe_perturb_coplanar(&points, &err) {
-            Some(perturbed) => attempt(perturbed, true),
-            None => Err(err),
-        },
+    match attempt(&mut points, false) {
+        Err(err) if matches!(degenerate_mode, DegenerateMode::PerturbCoplanar) => {
+            match maybe_perturb_coplanar(&points, &err) {
+                Some(mut perturbed) => attempt(&mut perturbed, true),
+                None => Err(err),
+            }
+        }
+        result => result,
     }
 }
 
@@ -561,10 +559,6 @@ fn validate_and_canonicalize_unit_points(points: &mut [Vec3]) -> Result<(), crat
     }
 }
 
-fn canonicalize_unit_points(points: &mut [Vec3]) {
-    let _ = canonicalize_and_find_first_non_finite(points);
-}
-
 /// Map effective cells back to original input indices.
 ///
 /// Welded twins alias their canonical cell's `(start, len)` range in the
@@ -577,19 +571,22 @@ fn remap_cells_to_original_indices(
     eff_cells: Vec<VoronoiCell>,
     eff_cell_indices: Vec<u32>,
 ) -> (Vec<VoronoiCell>, Vec<u32>, Option<Vec<u32>>) {
-    if let Some(merge_result) = merge_result {
-        let mut eff_to_canonical: Vec<u32> = vec![u32::MAX; eff_cells.len()];
-        let mut new_cells = Vec::with_capacity(points.len());
-        let mut weld_map = Vec::with_capacity(points.len());
-
-        for orig_idx in 0..points.len() {
-            let eff_idx = merge_result.original_to_effective[orig_idx] as usize;
-            if eff_to_canonical[eff_idx] == u32::MAX {
-                eff_to_canonical[eff_idx] = orig_idx as u32;
-            }
-            weld_map.push(eff_to_canonical[eff_idx]);
-            new_cells.push(eff_cells[eff_idx]);
-        }
+    #[cfg(not(feature = "parallel"))]
+    use crate::serial::*;
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    if let Some(merge) = merge_result {
+        let originals = 0..points.len() as u32;
+        let (new_cells, weld_map) = originals
+            .into_par_iter()
+            .with_min_len(1 << 14)
+            .map(|i| {
+                (
+                    eff_cells[merge.effective(i) as usize],
+                    merge.representative(i),
+                )
+            })
+            .unzip();
         (new_cells, eff_cell_indices, Some(weld_map))
     } else {
         (eff_cells, eff_cell_indices, None)

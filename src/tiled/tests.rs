@@ -293,20 +293,16 @@ fn close_pairs_match_brute_force() {
 
 #[test]
 fn merging_equals_building_what_is_left() {
-    for n in [300, 40_000] {
+    for n in [300, 40_000, 150_000] {
         let sites = clumped(n, 1e-6);
         let mut left = Vec::new();
         let mut resolve = |pairs: &[(u32, u32)]| {
-            let mut kept = vec![true; sites.len()];
-            for &(a, b) in pairs {
-                kept[a.max(b) as usize] = false;
-            }
-            let mut renumbered = vec![0; sites.len()];
-            for i in (0..sites.len()).filter(|&i| kept[i]) {
-                renumbered[i] = left.len() as u32;
-                left.push(sites[i]);
-            }
-            (kept, renumbered)
+            let mut dropped: Vec<u32> = pairs.iter().map(|&(a, b)| a.max(b)).collect();
+            dropped.sort_unstable();
+            dropped.dedup();
+            let kept = |i: &usize| dropped.binary_search(&(*i as u32)).is_err();
+            left.extend((0..sites.len()).filter(kept).map(|i| sites[i]));
+            dropped
         };
         let options = Options {
             merge: Some(Merge {

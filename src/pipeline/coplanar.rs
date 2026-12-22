@@ -8,6 +8,7 @@ pub(super) struct CoplanarClass {
     pub(super) normal: DVec3,
 }
 
+/// Points to retry with after `err`, given the canonicalized points.
 pub(super) fn maybe_perturb_coplanar(
     points: &[Vec3],
     err: &crate::VoronoiError,
@@ -21,11 +22,9 @@ pub(super) fn maybe_perturb_coplanar(
     ) {
         return None;
     }
-    let mut canonical = points.to_vec();
-    super::canonicalize_unit_points(&mut canonical);
-    let class = classify_exact_affine_circle(&canonical)
-        .or_else(|| classify_near_great_circle(&canonical))?;
-    Some(perturb_coplanar_points(&canonical, class.normal))
+    let class =
+        classify_exact_affine_circle(points).or_else(|| classify_near_great_circle(points))?;
+    Some(perturb_coplanar_points(points, class.normal))
 }
 
 /// Certify affine coplanarity in the actual canonical f32 model. The seed

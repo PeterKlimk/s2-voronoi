@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub(super) const LEAF: usize = 16;
 pub(super) const FAN: usize = 8;
+/// Sites handled at a time when some are removed.
+const REMOVE_CHUNK: usize = 32 << 10;
 /// Sites searched for close pairs at a time.
 const PAIR_CHUNK: usize = 16 << 10;
 /// Later sites of the same cell compared one by one; the tree handles more.
@@ -40,6 +42,33 @@ pub(super) struct Node {
 fn dist(a: D3, b: D3) -> f64 {
     let d = sub(a, b);
     dot(d, d).sqrt()
+}
+
+/// Join the first `sizes[c]` elements of every chunk `c`.
+fn close_gaps<T: Copy + Send + Sync>(v: &mut Vec<T>, chunk: usize, sizes: &[usize]) {
+    // Chunks move down by the room in all earlier ones, so each overwrites the
+    // end of its predecessor. Set aside what leaves a chunk, close up within
+    // chunks, and only then put it in place.
+    let mut end = 0;
+    let moves: Vec<(usize, usize, Vec<T>)> = sizes
+        .iter()
+        .enumerate()
+        .map(|(c, &size)| {
+            let (start, to) = (c * chunk, end);
+            end += size;
+            let leaving = size.min(start - to);
+            (to, size, v[start..start + leaving].to_vec())
+        })
+        .collect();
+    v.par_chunks_mut(chunk).zip(&moves).for_each(|(v, m)| {
+        if !m.2.is_empty() {
+            v.copy_within(m.2.len()..m.1, 0);
+        }
+    });
+    for (to, _, leaving) in &moves {
+        v[*to..to + leaving.len()].copy_from_slice(leaving);
+    }
+    v.truncate(end);
 }
 
 #[derive(Default)]
@@ -292,20 +321,31 @@ impl Index {
         (count <= limit).then(|| found.concat())
     }
 
-    /// Drop the sites whose `kept` is false and renumber the others.
-    pub(super) fn retain(&mut self, kept: &[bool], renumbered: &[u32]) {
-        let mut to = 0;
-        for from in 0..self.site.len() {
-            let k = self.site[from];
-            let i = k as u32 as usize;
-            if kept[i] {
-                self.site[to] = k >> 32 << 32 | renumbered[i] as u64;
-                self.pos[to] = self.pos[from];
-                to += 1;
-            }
-        }
-        self.site.truncate(to);
-        self.pos.truncate(to);
+    /// Drop the sites with these input indices, which are ascending, and
+    /// renumber the others.
+    pub(super) fn remove(&mut self, dropped: &[u32]) {
+        let sizes: Vec<usize> = self
+            .site
+            .par_chunks_mut(REMOVE_CHUNK)
+            .zip(self.pos.par_chunks_mut(REMOVE_CHUNK))
+            .map(|(site, pos)| {
+                let mut to = 0;
+                for from in 0..site.len() {
+                    let i = site[from] as u32;
+                    let before = dropped.partition_point(|&d| d < i);
+                    if dropped.get(before) != Some(&i) {
+                        site[to] = site[from] - before as u64;
+                        if to != from {
+                            pos[to] = pos[from];
+                        }
+                        to += 1;
+                    }
+                }
+                to
+            })
+            .collect();
+        close_gaps(&mut self.site, REMOVE_CHUNK, &sizes);
+        close_gaps(&mut self.pos, REMOVE_CHUNK, &sizes);
         self.bound();
     }
 

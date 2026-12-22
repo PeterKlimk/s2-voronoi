@@ -2,45 +2,52 @@
 
 use glam::Vec3;
 
-/// How welding maps the input to the generators that are built.
+/// Which generators welding removed. Usually very few, so this does not hold an
+/// entry for every point.
 pub(crate) struct MergeResult {
-    /// Number of generators left.
-    pub effective_points: usize,
-    /// By original index, the index among those left.
-    pub original_to_effective: Vec<u32>,
+    /// Original indices of the removed ones, ascending.
+    dropped: Vec<u32>,
+    /// By position in `dropped`, the original index that represents each.
+    representatives: Vec<u32>,
 }
 
-/// Weld the classes connected by `pairs` among `n` points.
-///
-/// The representative is the smallest original index, and representatives keep
-/// their relative order. Also returns `kept[orig]`: whether `orig` represents
-/// its class.
-pub(crate) fn merge_result_from_pairs(n: usize, pairs: &[(u32, u32)]) -> (MergeResult, Vec<bool>) {
-    let mut classes = super::union_find::SparseUnionFind::new();
-    for &(a, b) in pairs {
-        classes.union_keep_min(a, b);
-    }
-    let mut kept = vec![true; n];
-    let mut original_to_effective = vec![0; n];
-    let (mut from, mut dropped) = (0, 0);
-    for id in classes.linked_ids() {
-        let representative = classes.find(id);
-        for i in from..id {
-            original_to_effective[i as usize] = i - dropped;
+impl MergeResult {
+    /// Weld the classes connected by `pairs`. The representative is the
+    /// smallest original index.
+    pub(crate) fn from_pairs(pairs: &[(u32, u32)]) -> Self {
+        let mut classes = super::union_find::SparseUnionFind::new();
+        for &(a, b) in pairs {
+            classes.union_keep_min(a, b);
         }
-        kept[id as usize] = false;
-        original_to_effective[id as usize] = original_to_effective[representative as usize];
-        dropped += 1;
-        from = id + 1;
+        let dropped = classes.linked_ids();
+        let representatives = dropped.iter().map(|&id| classes.find(id)).collect();
+        Self {
+            dropped,
+            representatives,
+        }
     }
-    for i in from..n as u32 {
-        original_to_effective[i as usize] = i - dropped;
+
+    /// Original indices of the removed generators, ascending.
+    pub(crate) fn dropped(&self) -> &[u32] {
+        &self.dropped
     }
-    let result = MergeResult {
-        effective_points: n - dropped as usize,
-        original_to_effective,
-    };
-    (result, kept)
+
+    /// The original index that represents `original`.
+    #[inline]
+    pub(crate) fn representative(&self, original: u32) -> u32 {
+        match self.dropped.binary_search(&original) {
+            Ok(k) => self.representatives[k],
+            Err(_) => original,
+        }
+    }
+
+    /// The index of `original`'s representative among the generators left,
+    /// which keep their relative order.
+    #[inline]
+    pub(crate) fn effective(&self, original: u32) -> u32 {
+        let kept = self.representative(original);
+        kept - self.dropped.partition_point(|&d| d < kept) as u32
+    }
 }
 
 /// Number of points equal to an earlier one.
@@ -57,17 +64,11 @@ mod tests {
     #[test]
     fn classes_are_transitive_and_keep_their_smallest_index() {
         // {1, 3, 6} through a chain that is linked last to first, and {4, 5}.
-        let (merge, kept) = merge_result_from_pairs(8, &[(6, 3), (5, 4), (3, 1), (1, 6)]);
-        assert_eq!(merge.effective_points, 5);
-        assert_eq!(merge.original_to_effective, [0, 1, 2, 1, 3, 3, 1, 4]);
-        assert_eq!(kept, [true, true, true, false, true, false, false, true]);
-    }
-
-    #[test]
-    fn no_pairs_is_the_identity() {
-        let (merge, kept) = merge_result_from_pairs(3, &[]);
-        assert_eq!(merge.original_to_effective, [0, 1, 2]);
-        assert_eq!((merge.effective_points, kept), (3, vec![true; 3]));
+        let merge = MergeResult::from_pairs(&[(6, 3), (5, 4), (3, 1), (1, 6)]);
+        assert_eq!(merge.dropped(), [3, 5, 6]);
+        let map = |f: &dyn Fn(u32) -> u32| (0..8).map(f).collect::<Vec<_>>();
+        assert_eq!(map(&|i| merge.effective(i)), [0, 1, 2, 1, 3, 3, 1, 4]);
+        assert_eq!(map(&|i| merge.representative(i)), [0, 1, 2, 1, 4, 4, 1, 7]);
     }
 
     #[test]

@@ -55,9 +55,9 @@ const MAX_LEAF_LOADS: usize = 48;
 /// Likewise for a group of leaves, whose leaves are then queried one by one.
 const MAX_GROUP_LOADS: usize = 96;
 
-/// Given links between sites, by input index, decide which sites to keep and
-/// the new index of every kept one.
-type Resolve<'a> = dyn FnMut(&[(u32, u32)]) -> (Vec<bool>, Vec<u32>) + 'a;
+/// Given links between sites, by input index, decide which sites to drop, in
+/// ascending order. The others are renumbered in order.
+type Resolve<'a> = dyn FnMut(&[(u32, u32)]) -> Vec<u32> + 'a;
 
 /// Sites to merge before building.
 pub(crate) struct Merge<'a> {
@@ -548,8 +548,7 @@ pub(crate) fn compute(
             .close_pairs(points, merge.threshold, merge.max_pairs)
             .ok_or(Error::TooManyPairs)?;
         if !pairs.is_empty() {
-            let (kept, renumbered) = (merge.resolve)(&pairs);
-            space.index.retain(&kept, &renumbered);
+            space.index.remove(&(merge.resolve)(&pairs));
         }
     }
     let n = space.index.pos.len();

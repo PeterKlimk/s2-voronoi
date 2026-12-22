@@ -48,7 +48,7 @@ fn disabled_weld_cell_killing_points() -> Vec<Vec3> {
 fn exact_zero_elision_rebuilds_a_strict_compact_mesh() {
     let points = disabled_weld_cell_killing_points();
     let state = run_core_pipeline(
-        points.clone(),
+        &mut points.clone(),
         PreprocessMode::Disabled,
         None,
         &mut tiled::Workspace::default(),
@@ -94,7 +94,7 @@ fn exact_zero_elision_rebuilds_a_strict_compact_mesh() {
     let mut welded_points = points.clone();
     welded_points.push(welded_points[5]);
     let welded_state = run_core_pipeline(
-        welded_points.clone(),
+        &mut welded_points.clone(),
         PreprocessMode::MergeWithin(1.0e-10),
         None,
         &mut tiled::Workspace::default(),
@@ -111,10 +111,8 @@ fn exact_zero_elision_rebuilds_a_strict_compact_mesh() {
         &welded_state.cell_indices,
     )
     .expect("welded effective mesh should admit the same quotient");
-    let original_to_cell: Vec<Option<u32>> = merge
-        .original_to_effective
-        .iter()
-        .map(|&effective| welded_elision.effective_to_cell[effective as usize])
+    let original_to_cell: Vec<Option<u32>> = (0..welded_points.len() as u32)
+        .map(|original| welded_elision.effective_to_cell[merge.effective(original) as usize])
         .collect();
     let elided_originals: Vec<usize> = original_to_cell
         .iter()
