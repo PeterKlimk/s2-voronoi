@@ -29,7 +29,9 @@ fn read_points(path: &str) -> Result<Vec<[f32; 3]>, String> {
         return Err("input must contain packed little-endian f32 xyz triples".into());
     }
     Ok(bytes
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|chunk| {
             [
                 f32::from_le_bytes(chunk[0..4].try_into().unwrap()),

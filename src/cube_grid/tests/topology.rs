@@ -30,9 +30,9 @@ fn test_cell_neighbors_unique() {
     for res in [4usize, 5, 8, 16] {
         let grid = CubeMapGrid::new(&[], res);
         let num_cells = 6 * res * res;
-        for cell in 0..num_cells {
+        assert_eq!(grid.topology.neighbors.len(), num_cells);
+        for (cell, neighbors) in grid.topology.neighbors.iter().enumerate() {
             let (face, iu, iv) = cell_to_face_ij(cell, res);
-            let neighbors = &grid.topology.neighbors[cell];
             let mut seen = std::collections::HashSet::<u32>::with_capacity(9);
             for &ncell in neighbors.iter() {
                 if ncell == u32::MAX {

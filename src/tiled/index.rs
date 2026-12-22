@@ -399,8 +399,8 @@ impl Index {
                 continue;
             }
             let lo = i as usize * LEAF;
-            for g in lo..(lo + LEAF).min(self.pos.len()) {
-                let s = dist(d, self.pos[g]);
+            for (g, &q) in (lo..).zip(self.pos[lo..].iter().take(LEAF)) {
+                let s = dist(d, q);
                 if s < reach {
                     (best, reach) = (g as u32, s);
                 }
