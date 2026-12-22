@@ -12,8 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub(super) const LEAF: usize = 16;
 pub(super) const FAN: usize = 8;
-/// Leaves searched for close pairs at a time.
-const PAIR_CHUNK: usize = 1024;
+/// Sites searched for close pairs at a time.
+const PAIR_CHUNK: usize = 16 << 10;
+/// Later sites of the same cell compared one by one; the tree handles more.
+const MAX_CELL_SCAN: usize = 32;
+/// Finer cells are used where this many later sites share one.
+const CROWD: usize = 6;
 
 /// Shared output pointer; tiles write disjoint index ranges.
 pub(super) struct Out<T>(pub(super) *mut T);
@@ -192,6 +196,10 @@ impl Index {
 
     /// Pairs of sites whose `f32` distance is below `threshold`, by input
     /// index, or `None` if there are more than `limit`.
+    ///
+    /// Sites of one curve cell are consecutive. A pair in different cells has
+    /// both sites close to a cell border, and few sites are, so only those need
+    /// the tree. The rest is one pass in memory order.
     pub(super) fn close_pairs(
         &self,
         points: &[[f32; 3]],
@@ -202,50 +210,76 @@ impl Index {
         // difference by at most its own size times that, plus rounding.
         let h = threshold as f64 * 1.01 + 1e-6;
         let square = threshold * threshold;
+        // Moving by h changes a cube-face coordinate by at most sqrt(6) h. The
+        // rest covers the f32 rounding of the keys.
+        let mut margin = (2.45 * h + 5e-7) * CELLS_PER_UNIT;
+        // Coarser cells have less border but more sites to compare. This is the
+        // choice for sparse sites; crowded ones refine it.
+        let mut coarse = 0;
+        while margin > 0.01 && coarse < CELL_BITS {
+            margin *= 0.5;
+            coarse += 1;
+        }
+        let n = self.pos.len();
+        let same = |a: usize, b: usize, coarse: u32| {
+            b < n && (self.site[a] ^ self.site[b]) >> (32 + 2 * coarse) == 0
+        };
         let total = AtomicUsize::new(0);
-        let leaves = self.levels[0].len();
-        let found: Vec<Vec<(u32, u32)>> = (0..leaves.div_ceil(PAIR_CHUNK))
+        let found: Vec<Vec<(u32, u32)>> = (0..n.div_ceil(PAIR_CHUNK))
             .into_par_iter()
             .map(|chunk| {
                 let (mut st, mut near, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
+                let test = |a: usize, b: usize, pairs: &mut Vec<(u32, u32)>| {
+                    let (i, j) = (self.site[a] as u32, self.site[b] as u32);
+                    let (p, q) = (points[i as usize], points[j as usize]);
+                    let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+                    if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < square {
+                        pairs.push((i, j));
+                    }
+                };
+                let close = |a: usize, b: usize| {
+                    let d = sub(self.pos[a], self.pos[b]);
+                    dot(d, d) <= h * h
+                };
                 let lo = chunk * PAIR_CHUNK;
-                for leaf in lo..(lo + PAIR_CHUNK).min(leaves) {
+                for a in lo..(lo + PAIR_CHUNK).min(n) {
+                    // Each pair is found from its first site.
+                    let (mut coarse, mut margin) = (coarse, margin);
+                    while same(a, a + CROWD, coarse) && coarse > 0 && margin < 0.1 {
+                        coarse -= 1;
+                        margin *= 2.0;
+                    }
+                    let mut b = a + 1;
+                    while b - a <= MAX_CELL_SCAN && same(a, b, coarse) {
+                        b += 1;
+                    }
+                    let whole = b - a <= MAX_CELL_SCAN;
+                    if whole {
+                        for b in a + 1..b {
+                            if close(a, b) {
+                                test(a, b, &mut pairs);
+                            }
+                        }
+                        let scale = CELLS_PER_UNIT / (1u32 << coarse) as f64;
+                        if !near_cell_border(self.pos[a], scale, margin) {
+                            continue;
+                        }
+                    }
                     if total.load(Relaxed) > limit {
                         break;
                     }
                     let first = pairs.len();
-                    let sites = |leaf: usize| {
-                        let lo = leaf * LEAF;
-                        lo..(lo + LEAF).min(self.pos.len())
+                    let ball = Node {
+                        c: self.pos[a],
+                        r: 0.0,
                     };
-                    let mut test = |a: usize, b: usize| {
-                        let d = sub(self.pos[a], self.pos[b]);
-                        if dot(d, d) > h * h {
-                            return;
-                        }
-                        let (i, j) = (self.site[a] as u32, self.site[b] as u32);
-                        let (p, q) = (points[i as usize], points[j as usize]);
-                        let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
-                        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < square {
-                            pairs.push((i, j));
-                        }
-                    };
-                    for a in sites(leaf) {
-                        for b in a + 1..sites(leaf).end {
-                            test(a, b);
-                        }
-                    }
-                    // Earlier leaves have met this one already.
-                    let node = self.levels[0][leaf];
                     near.clear();
-                    self.near(node, h, (0, leaf + 1), usize::MAX, &mut st, &mut near);
-                    for &other in &near {
-                        let b = self.levels[0][other as usize];
-                        let reach = (b.r + h) * (1.0 + 1e-12);
-                        for a in sites(leaf) {
-                            let d = sub(self.pos[a], b.c);
-                            if dot(d, d) <= reach * reach {
-                                sites(other as usize).for_each(|b| test(a, b));
+                    self.near(ball, h, (0, a / LEAF), usize::MAX, &mut st, &mut near);
+                    for &leaf in &near {
+                        let lo = leaf as usize * LEAF;
+                        for b in lo.max(a + 1)..(lo + LEAF).min(n) {
+                            if close(a, b) && !(whole && same(a, b, coarse)) {
+                                test(a, b, &mut pairs);
                             }
                         }
                     }
@@ -254,7 +288,8 @@ impl Index {
                 pairs
             })
             .collect();
-        (total.into_inner() <= limit).then(|| found.concat())
+        let count: usize = found.iter().map(Vec::len).sum();
+        (count <= limit).then(|| found.concat())
     }
 
     /// Drop the sites whose `kept` is false and renumber the others.

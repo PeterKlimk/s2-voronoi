@@ -196,6 +196,33 @@ fn hilbert(x: u32, y: u32) -> u32 {
     key
 }
 
+/// Curve cells per unit of a cube-face coordinate, which spans -1 to 1.
+pub(super) const CELLS_PER_UNIT: f64 = 8192.0;
+/// Bits of a cell's position along one axis.
+pub(super) const CELL_BITS: u32 = 14;
+
+/// Whether `p` is within `margin` cells of the border of its cell, when there
+/// are `scale` cells per unit.
+#[inline]
+pub(super) fn near_cell_border(p: D3, scale: f64, margin: f64) -> bool {
+    let a = p.map(f64::abs);
+    let k = if a[0] >= a[1] && a[0] >= a[2] {
+        0
+    } else if a[1] >= a[2] {
+        1
+    } else {
+        2
+    };
+    let s = scale / a[k];
+    let near = |t: f64| {
+        // Truncation is flooring here, since the sum is never negative.
+        let x = t * s + scale;
+        let f = x - x as i64 as f64;
+        f <= margin || f >= 1.0 - margin
+    };
+    near(p[(k + 1) % 3]) | near(p[(k + 2) % 3])
+}
+
 /// 31-bit cube-face Hilbert key.
 #[inline]
 pub(super) fn hilbert_key(p: [f32; 3]) -> u32 {
