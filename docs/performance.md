@@ -55,6 +55,21 @@ single hull would not do, and is what independence between threads costs.
 `VoronoiWorkspace` keeps the index and per-worker buffers between calls. What it saves is mostly
 page faults, so it matters most for repeated builds on many threads.
 
+## Derived views
+
+Billions of user cycles for one call on a million uniform generators, one thread, before and after
+the December 2026 rewrite on shared per-vertex cell lists (`incidence.rs`):
+
+| Call | Before | After |
+| --- | ---: | ---: |
+| `validate` | 10.1 | 0.9 |
+| `build_adjacency` | 1.8 | 0.7 |
+| `delaunay_triangles` | 1.9 | 0.6 |
+| `lloyd_step` | 1.5 | 1.3 |
+
+All four now also run in parallel. A diagram with a defect is validated a second time by the slower
+code that counts every kind.
+
 [`internal/clipping-engine-performance.md`](internal/clipping-engine-performance.md) is the
 performance record of the former engine. Its measurement advice still applies; its numbers, knobs
 and open queue do not.
