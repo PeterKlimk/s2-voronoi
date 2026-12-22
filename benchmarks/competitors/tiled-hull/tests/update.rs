@@ -89,11 +89,12 @@ fn relaxation_matches_fresh_diagrams() {
     }
 }
 
-/// Small moves are repaired, large ones turn facets over and are rebuilt.
+/// Small moves are repaired, even where they turn facets over; large ones are
+/// rebuilt.
 #[test]
 fn random_motion_is_repaired_or_rebuilt() {
     let mut r = Random(5);
-    for (size, least, most) in [(0.0, 8, 8), (1e-5, 1, 8), (1e-3, 0, 8), (1.0, 0, 0)] {
+    for (size, least, most) in [(0.0, 8, 8), (1e-3, 8, 8), (0.02, 8, 8), (1.0, 0, 0)] {
         let mut sites = r.sites(40_000);
         let mut m = Moving::new(&sites).unwrap();
         let mut steps = Vec::new();
@@ -106,6 +107,8 @@ fn random_motion_is_repaired_or_rebuilt() {
         }
         let count = repairs(&steps);
         assert!((least..=most).contains(&count), "{size}: {steps:?}");
+        let held = |s: &Step| matches!(s, Step::Repaired { held, .. } if *held > 0);
+        assert!(size != 0.02 || steps.iter().any(held), "{steps:?}");
     }
 }
 
@@ -156,6 +159,45 @@ fn rotated_cocircular_grid() {
         assert!(matches!(m.update(&sites).unwrap(), Step::Repaired { .. }));
         check(&sites, m.diagram());
     }
+}
+
+/// A few sites jump across many others, which only moving them one at a time
+/// can repair.
+#[test]
+fn long_jumps_are_repaired() {
+    let mut r = Random(11);
+    for n in [3_000, 40_000] {
+        let mut sites = r.sites(n);
+        let mut m = Moving::new(&sites).unwrap();
+        for step in 0..6 {
+            for i in 0..4 {
+                let p = &mut sites[(step * 97 + i * 31) % n];
+                *p = unit(p.map(|x| x as f64 + 0.1 * r.next()));
+            }
+            let how = m.update(&sites).unwrap();
+            assert!(matches!(how, Step::Repaired { held: 1.., .. }), "{how:?}");
+            let fresh = compute(&sites).unwrap();
+            let (a, b) = (check(&sites, m.diagram()), check(&sites, &fresh));
+            assert_eq!(a.fingerprint, b.fingerprint);
+        }
+    }
+}
+
+/// Hopeless motion soon stops being tried, but not for good.
+#[test]
+fn repair_resumes_after_rebuilds() {
+    let mut r = Random(12);
+    let mut sites = r.sites(5_000);
+    let mut m = Moving::new(&sites).unwrap();
+    for _ in 0..20 {
+        r.jitter(&mut sites, 1.0);
+        assert_eq!(m.update(&sites).unwrap(), Step::Rebuilt);
+        check(&sites, m.diagram());
+    }
+    let still = |_| m.update(&sites).unwrap();
+    let steps: Vec<_> = (0..20).map(still).collect();
+    assert!(repairs(&steps) >= 4, "{steps:?}");
+    assert!(matches!(steps[19], Step::Repaired { .. }));
 }
 
 /// A mirrored sphere has every facet inside out, and one squashed to a

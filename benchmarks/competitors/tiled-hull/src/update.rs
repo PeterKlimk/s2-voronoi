@@ -7,16 +7,28 @@
 //! 2. no facet sees the site across any of its edges, exactly.
 //!
 //! Together these prove the triangulation Delaunay, as they would for one built
-//! from scratch. Edges failing (2) are flipped; anything else means a rebuild.
+//! from scratch. Edges failing (2) are flipped. Sites around a facet that turned
+//! over are held at their old positions, where it was valid, while the rest is
+//! repaired; then each moves to its new position by steps that turn nothing over,
+//! with flips between them clearing its way. Anything else means a rebuild.
 use crate::{geom::*, run, Diagram, Out, Workspace};
 use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Facets per parallel piece. Fixed, so that results do not depend on threads.
 const PIECE: usize = 1 << 15;
 /// Sites per piece of cell loops, with about as many facets.
 const SITES: usize = PIECE / 2;
 /// With more bad edges than one per this many sites, a rebuild is cheaper.
-const MAX_BAD: usize = 4;
+const MAX_BAD: usize = 8;
+/// Likewise for sites to be moved one at a time.
+const MAX_HELD: usize = 64;
+/// After several failed repairs in a row, up to this many steps are rebuilt
+/// without trying.
+const MAX_SKIP: u32 = 15;
+/// Attempts to move one site, whole or in part, before giving up.
+const MAX_TRIES: usize = 200;
 /// Up to one changed loop per this many sites, loops are patched one by one.
 const MAX_PATCH: usize = 8;
 /// Any direction will do that is on no edge; a tie causes a rebuild.
@@ -26,7 +38,11 @@ const PROBE: D3 = [0.350_517_283, -0.612_908_117, 0.708_153_939];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Rebuilt,
-    Repaired { flips: usize },
+    /// `held` sites were moved one at a time.
+    Repaired {
+        flips: usize,
+        held: usize,
+    },
 }
 
 /// The diagram of a set of sites that moves a little at a time.
@@ -44,11 +60,19 @@ pub struct Moving {
     first: Vec<u32>,
     degree: Vec<u32>,
     ids: Vec<u32>,
+    /// Positions of the previous step.
+    old: Vec<D3>,
     valid: bool,
+    /// Failed repairs in a row, and steps left to rebuild without trying.
+    failures: u32,
+    skip: u32,
 }
 
-/// A bad edge met a facet that the sites' motion turned over.
+/// The triangulation cannot be repaired, or not cheaply.
 struct Broken;
+
+/// A site, and the position it should have.
+type Move = (u32, D3);
 
 fn facet(p: &[D3], v: [u32; 3]) -> Tri {
     let [x, y, z] = v.map(|i| p[i as usize]);
@@ -177,11 +201,19 @@ impl Moving {
     /// diagram is unspecified, but another update may follow.
     pub fn update(&mut self, points: &[[f32; 3]]) -> Result<Step, String> {
         if self.valid && points.len() == self.diagram.cells.len() {
-            if self.links.is_empty() {
-                self.link();
-            }
-            if let Ok(flips) = self.repair(points) {
-                return Ok(Step::Repaired { flips });
+            if self.skip > 0 {
+                self.skip -= 1;
+            } else {
+                if self.links.is_empty() {
+                    self.link();
+                }
+                if let Ok(step) = self.repair(points) {
+                    self.failures = 0;
+                    return Ok(step);
+                }
+                // One failure says little: relaxation often starts with one.
+                self.skip = ((1 << self.failures) - 1).min(MAX_SKIP);
+                self.failures = (self.failures + 1).min(8);
             }
         }
         self.rebuild(points)?;
@@ -248,33 +280,155 @@ impl Moving {
         unsafe { self.links.set_len(faces) };
     }
 
-    fn repair(&mut self, points: &[[f32; 3]]) -> Result<usize, Broken> {
+    /// Facets around a site, given one of its corners.
+    fn star<'a>(links: &'a [[u32; 3]], h0: u32) -> impl Iterator<Item = u32> + 'a {
+        let next = move |&h: &u32| {
+            let h = links[(h >> 2) as usize][(h as usize % 4 + 2) % 3];
+            (h != h0).then_some(h)
+        };
+        std::iter::successors(Some(h0), next).map(|h| h >> 2)
+    }
+
+    /// Put sites back where they were until no facet is turned over, starting
+    /// from the facets `broken`. Returns the sites with the positions they
+    /// should have, and every facet that has one of them as a corner.
+    fn hold(&mut self, mut broken: Vec<u32>) -> Result<(Vec<Move>, Vec<u32>), Broken> {
+        let p = &mut self.space.index.pos;
+        let mut held: HashMap<u32, D3> = HashMap::new();
+        let mut order = Vec::new();
+        let mut around = Vec::new();
+        while !broken.is_empty() {
+            let from = order.len();
+            for &g in broken.iter().flat_map(|&t| &self.corners[t as usize]) {
+                held.entry(g).or_insert_with(|| {
+                    order.push(g);
+                    std::mem::replace(&mut p[g as usize], self.old[g as usize])
+                });
+            }
+            if order.len() == from || order.len() > p.len() / MAX_HELD {
+                return Err(Broken);
+            }
+            let start = around.len();
+            for &g in &order[from..] {
+                around.extend(Self::star(&self.links, self.first[g as usize]));
+            }
+            broken.clear();
+            broken.extend(around[start..].iter().filter(|&&t| {
+                let t = facet(p, self.corners[t as usize]);
+                t.d <= t.err
+            }));
+        }
+        around.sort_unstable();
+        around.dedup();
+        Ok((order.into_iter().map(|g| (g, held[&g])).collect(), around))
+    }
+
+    /// Move site `g` to `to`, flipping edges as it goes.
+    fn shift(&mut self, g: u32, to: D3, done: &mut Vec<Flips>) -> Result<(), Broken> {
+        for _ in 0..MAX_TRIES {
+            let star: Vec<u32> = Self::star(&self.links, self.first[g as usize]).collect();
+            let p = &mut self.space.index.pos;
+            let from = p[g as usize];
+            // Go as far as possible, by halves, without turning a facet over.
+            let mut part = 1.0;
+            loop {
+                p[g as usize] = if part == 1.0 {
+                    to
+                } else {
+                    let q: D3 = std::array::from_fn(|k| from[k] + part * (to[k] - from[k]));
+                    let l = dot(q, q).sqrt();
+                    q.map(|x| x / l)
+                };
+                let valid = star.iter().all(|&t| {
+                    let t = facet(p, self.corners[t as usize]);
+                    t.d > t.err
+                });
+                if valid {
+                    break;
+                }
+                part *= 0.5;
+                if part < 1e-6 {
+                    return Err(Broken);
+                }
+            }
+            for &t in &star {
+                self.diagram.vertices[t as usize] = vertex(&facet(p, self.corners[t as usize]));
+            }
+            let edges = star.iter().flat_map(|t| (0..3).map(move |e| 4 * t + e));
+            let flips = self.whole().repair(edges.collect())?;
+            self.note(&flips);
+            done.push(flips);
+            if part == 1.0 {
+                return Ok(());
+            }
+        }
+        Err(Broken)
+    }
+
+    fn whole(&mut self) -> Piece<'_> {
+        Piece {
+            base: 0,
+            corners: &mut self.corners,
+            links: &mut self.links,
+            vertices: &mut self.diagram.vertices,
+            p: &self.space.index.pos,
+            ids: &self.ids,
+        }
+    }
+
+    /// Keep `first` valid after flips. Every site of a flipped pair is still a
+    /// corner of some touched facet.
+    fn note(&mut self, flips: &Flips) {
+        for &t in &flips.touched {
+            for (e, &g) in self.corners[t as usize].iter().enumerate() {
+                self.first[g as usize] = 4 * t + e as u32;
+            }
+        }
+    }
+
+    fn repair(&mut self, points: &[[f32; 3]]) -> Result<Step, Broken> {
         let index = &mut self.space.index;
-        index
-            .pos
-            .par_iter_mut()
-            .zip(&index.site)
+        std::mem::swap(&mut index.pos, &mut self.old);
+        let valid = AtomicBool::new(true);
+        (index.site)
+            .par_iter()
             .with_min_len(SITES)
-            .try_for_each(|(p, &s)| {
+            .map(|&s| {
                 let q = points[s as u32 as usize];
                 let l = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-                *p = unit(q);
-                ((l - 1.0).abs() < 1e-3).then_some(()).ok_or(Broken)
-            })?;
-        let (p, ids, vertices) = (&index.pos[..], &self.ids[..], &mut self.diagram.vertices);
-        let n = p.len();
+                // False for NaN too.
+                let ok = (l - 1.0).abs() < 1e-3;
+                if !ok {
+                    valid.store(false, Relaxed);
+                }
+                unit(q)
+            })
+            .collect_into_vec(&mut index.pos);
+        if !valid.into_inner() {
+            return Err(Broken);
+        }
+        let n = index.pos.len();
 
         // Test every facet and edge as they stand.
-        let (corners, links) = (&self.corners, &self.links);
-        let tests: Vec<(Vec<u32>, usize)> = vertices
+        struct Test {
+            bad: Vec<u32>,
+            broken: Vec<u32>,
+            probes: usize,
+        }
+        let (p, ids, corners, links) = (&index.pos[..], &self.ids, &self.corners, &self.links);
+        let mut tests: Vec<Test> = (self.diagram.vertices)
             .par_chunks_mut(PIECE)
             .enumerate()
             .map(|(k, out)| {
-                let (mut bad, mut probes) = (Vec::new(), 0);
+                let (mut bad, mut broken, mut probes) = (Vec::new(), Vec::new(), 0);
                 for (i, x) in (k * PIECE..).zip(out) {
                     let t = facet(p, corners[i]);
                     if t.d <= t.err {
-                        return Err(Broken);
+                        broken.push(i as u32);
+                        if broken.len() > PIECE / MAX_HELD {
+                            return Err(Broken);
+                        }
+                        continue;
                     }
                     probes += contains_probe(p, &t).ok_or(Broken)? as usize;
                     for (e, &o) in links[i].iter().enumerate() {
@@ -288,15 +442,35 @@ impl Moving {
                     }
                     *x = vertex(&t);
                 }
-                Ok((bad, probes))
+                Ok(Test {
+                    bad,
+                    broken,
+                    probes,
+                })
             })
             .collect::<Result<_, Broken>>()?;
-        let count: usize = tests.iter().map(|t| t.0.len()).sum();
-        if tests.iter().map(|t| t.1).sum::<usize>() != 1 || count > n / MAX_BAD {
+        if tests.iter().map(|t| t.bad.len()).sum::<usize>() > n / MAX_BAD {
             return Err(Broken);
         }
-        if count == 0 {
-            return Ok(0);
+        let broken: Vec<u32> = tests.iter().flat_map(|t| &t.broken).copied().collect();
+        let mut held = Vec::new();
+        if broken.is_empty() {
+            if tests.iter().map(|t| t.probes).sum::<usize>() != 1 {
+                return Err(Broken);
+            }
+            if tests.iter().all(|t| t.bad.is_empty()) {
+                return Ok(Step::Repaired { flips: 0, held: 0 });
+            }
+        } else {
+            let around;
+            (held, around) = self.hold(broken)?;
+            for t in around {
+                let x = facet(&self.space.index.pos, self.corners[t as usize]);
+                self.diagram.vertices[t as usize] = vertex(&x);
+                tests[t as usize / PIECE]
+                    .bad
+                    .extend((0..3).map(|e| 4 * t + e));
+            }
         }
 
         // Flip inside each piece at once, then across pieces.
@@ -304,34 +478,46 @@ impl Moving {
             .corners
             .par_chunks_mut(PIECE)
             .zip(self.links.par_chunks_mut(PIECE))
-            .zip(vertices.par_chunks_mut(PIECE))
+            .zip(self.diagram.vertices.par_chunks_mut(PIECE))
             .zip(tests)
             .enumerate()
-            .map(|(k, (((corners, links), vertices), (bad, _)))| {
+            .map(|(k, (((corners, links), vertices), test))| {
                 let base = k * PIECE;
                 Piece {
                     base,
                     corners,
                     links,
                     vertices,
-                    p,
-                    ids,
+                    p: &self.space.index.pos,
+                    ids: &self.ids,
                 }
-                .repair(bad)
+                .repair(test.bad)
             })
             .collect::<Result<_, Broken>>()?;
         let deferred = done.iter().flat_map(|f| &f.deferred).copied().collect();
-        let mut whole = Piece {
-            base: 0,
-            corners: &mut self.corners,
-            links: &mut self.links,
-            vertices,
-            p,
-            ids,
-        };
-        done.push(whole.repair(deferred)?);
+        done.push(self.whole().repair(deferred)?);
+        if !held.is_empty() {
+            done.iter().for_each(|f| self.note(f));
+            for &(g, to) in &held {
+                self.shift(g, to, &mut done)?;
+            }
+            // The facets were not known to cover the sphere once. They are now
+            // in their final places, so ask again.
+            let p = &self.space.index.pos;
+            let probes = (self.corners)
+                .par_iter()
+                .with_min_len(4096)
+                .map(|&v| contains_probe(p, &facet(p, v)).map(usize::from))
+                .try_reduce(|| 0, |a, b| Some(a + b));
+            if probes != Some(1) {
+                return Err(Broken);
+            }
+        }
         self.relink(&done);
-        Ok(done.iter().map(|f| f.touched.len() / 2).sum())
+        Ok(Step::Repaired {
+            flips: done.iter().map(|f| f.touched.len() / 2).sum(),
+            held: held.len(),
+        })
     }
 
     /// Update the cell loops after flips. Every site of a flipped pair is still

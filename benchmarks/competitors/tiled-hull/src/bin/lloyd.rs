@@ -1,4 +1,5 @@
-//! Lloyd relaxation: repairing each diagram against rebuilding it.
+//! Moving sites, by Lloyd relaxation or at random: repairing each diagram
+//! against rebuilding it.
 use bench_tiled_hull::{
     geom::*,
     update::{Moving, Step},
@@ -30,6 +31,21 @@ fn centroids(d: &Diagram, out: &mut Vec<[f32; 3]>) {
         .collect_into_vec(out);
 }
 
+/// Move each site in the direction `mix(site, step)` by up to `size`.
+fn jitter(sites: &mut [[f32; 3]], step: u64, size: f64) {
+    sites.par_iter_mut().enumerate().for_each(|(i, p)| {
+        let mut h = (i as u64) << 20 | step;
+        let q = p.map(|x| {
+            h = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x as f64 + size * ((z >> 32) as f64 / (1u64 << 31) as f64 - 1.0)
+        });
+        let l = dot(q, q).sqrt();
+        *p = q.map(|x| (x / l) as f32);
+    });
+}
+
 fn check(sites: &[[f32; 3]], d: &Diagram) -> Audit {
     audit(sites, &d.vertices, |i| {
         let (s, l) = d.cells[i];
@@ -39,10 +55,14 @@ fn check(sites: &[[f32; 3]], d: &Diagram) -> Audit {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: INPUT.f32 STEPS [--verify] [--rebuild]";
+    let usage = "usage: INPUT.f32 STEPS [--jitter SPACINGS] [--verify] [--rebuild]";
     let input = args.first().ok_or(usage)?;
     let steps: usize = args.get(1).and_then(|s| s.parse().ok()).ok_or(usage)?;
     let verify = args.iter().any(|a| a == "--verify");
+    let random: Option<f64> = match args.iter().position(|a| a == "--jitter") {
+        Some(i) => Some(args.get(i + 1).and_then(|s| s.parse().ok()).ok_or(usage)?),
+        None => None,
+    };
     let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
     let mut sites: Vec<[f32; 3]> = bytes
         .chunks_exact(12)
@@ -57,7 +77,12 @@ fn main() -> Result<(), String> {
     space.compute_into(&sites, &mut fresh)?;
     let mut total = 0.0;
     for step in 1..=steps {
-        centroids(if rebuild { &fresh } else { moving.diagram() }, &mut sites);
+        if let Some(size) = random {
+            let spacing = (4.0 * std::f64::consts::PI / sites.len() as f64).sqrt();
+            jitter(&mut sites, step as u64, size * spacing);
+        } else {
+            centroids(if rebuild { &fresh } else { moving.diagram() }, &mut sites);
+        }
         let start = Instant::now();
         let how = if rebuild {
             space.compute_into(&sites, &mut fresh)?;

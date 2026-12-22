@@ -355,9 +355,11 @@ and 32 hardware threads were slower than 16; neither is used.
 `update::Moving` carries a diagram from one set of positions to the next. It
 checks that every facet still faces outward, that one direction lies in exactly
 one facet, and that no facet sees the site across any of its edges, exactly.
-That proves the old triangulation is still Delaunay. Failing edges are flipped;
-any other failure, or a bad edge for more than a quarter of the sites, means a
-rebuild. The retired temporal experiments (PERF-004) lacked such a proof.
+That proves the old triangulation is still Delaunay. Failing edges are flipped.
+Sites around a facet that turned over are held at their old positions during
+that, then moved one at a time, with flips clearing their way. Any other failure,
+a bad edge for more than an eighth of the sites, or more than one held site in 64
+means a rebuild, and repeated failures suspend repairs for up to 15 steps. The retired temporal experiments (PERF-004) lacked such a proof.
 
 `lloyd INPUT.f32 STEPS [--verify] [--rebuild]` runs Lloyd relaxation, timing the
 diagram only. Medians in ms, 30 steps, each method in its own processes (5 to 1
@@ -377,10 +379,28 @@ rounds), rebuilding into reused storage:
 The first step from random sites moves them a quarter of a spacing and turns
 some facets over, so it pays for a failed check and a rebuild. Later steps turned
 none over on uniform 1M, and change 10% of facets at step two and 0.15% by step
-60. Independent random motion is harder: on uniform 1M even 0.001 spacings turned
-4 facets over in one of two steps, which forces a rebuild.
+60. This table predates one-at-a-time moves, which rebuild uniform and clustered
+1M at step one 7-10 ms slower and leave 30-step totals within 5%.
 
-All 40 steps audit clean on six inputs. They match a fresh diagram's topology on
+Independent random motion is harder, as it keeps turning facets over. `--jitter`
+moves each site by up to the given number of mean spacings per axis. Medians in
+ms on 16 threads, 3 or 5 rounds of 10 steps, with other programs running:
+
+| Input | Jitter | Update | Rebuild | Steps rebuilt anyway |
+|---|---:|---:|---:|---:|
+| uniform 1M | 0.001 | **11.6** | 32.4 | 0 of 10 |
+| uniform 1M | 0.01 | **21.6** | 33.2 | 0 of 10 |
+| uniform 1M | 0.03 | 31.2 | 32.4 | 0 of 10 |
+| uniform 1M | 0.1 | 33.3 | 31.7 | 10 of 10 |
+| fib 1M | 0.01 | **8.1** | 30.4 | 0 of 10 |
+| fib 1M | 0.1 | **23.3** | 29.8 | 0 of 10 |
+| mega 1M | 0.001 | 31.9 | 35.5 | 0 of 10 |
+| mega 1M | 0.01 | 37.5 | 35.6 | 10 of 10 |
+
+Mean spacing means little inside a dense cluster, hence mega. With jitter, 240
+steps on six inputs audit clean and match a fresh diagram's topology.
+
+Under relaxation, all 40 steps audit clean on six inputs. They match a fresh diagram's topology on
 five; the sixth, a grid, has exactly cocircular sites, which a repair may resolve
 differently. Facets are now numbered as the cell loops reach them. That costs
 builds 1-4% in user cycles but cut the edges flipped serially at step two of
