@@ -2,32 +2,6 @@ use super::*;
 use crate::test_support::{effective_arrays, effective_generators, fib_sphere};
 use glam::Vec3;
 
-#[test]
-fn strict_issue_messages_are_stable() {
-    use StrictValidationIssue as Issue;
-
-    let cases = [
-        (Issue::OffSphereVertex, "off-sphere vertex"),
-        (Issue::WeldMap, "weld map"),
-        (Issue::InvalidVertexReference, "invalid vertex reference"),
-        (Issue::DuplicateVertexInCell, "duplicate vertex in cell"),
-        (Issue::DegenerateCell, "degenerate cell"),
-        (Issue::DuplicateCell, "duplicate cell"),
-        (Issue::LowIncidenceVertex, "low-incidence vertex"),
-        (
-            Issue::UnpairedOverusedOrMisorientedEdge,
-            "unpaired, overused, or misoriented edge",
-        ),
-        (Issue::AntipodalEdge, "antipodal edge"),
-        (Issue::DisconnectedSubdivision, "disconnected subdivision"),
-        (Issue::BadEulerCharacteristic, "bad euler characteristic"),
-    ];
-
-    for (issue, expected) in cases {
-        assert_eq!(issue.message(), expected);
-    }
-}
-
 /// A single triangular cell: its three edges are each used once, and the
 /// sphere has no boundary, so all three are unpaired interior edges —
 /// not strictly valid, with every vertex index in range.
@@ -141,7 +115,25 @@ fn assert_strict_reason(
 ) {
     assert_eq!(generators.len(), cells.len(), "test fixture cardinality");
     let diagram = diagram_from_effective(generators, vertices, cells, cell_indices);
-    assert_eq!(verify_sphere_fast(&diagram), Err(expected));
+    assert!(fast::validate_clean(&diagram).is_none(), "{expected}");
+    let report = validate(&diagram);
+    let count = match expected {
+        "off-sphere vertex" => report.vertices_off_sphere,
+        "invalid vertex reference" => report.invalid_vertex_references,
+        "duplicate vertex in cell" => report.cells_with_duplicate_vertices,
+        "degenerate cell" => report.degenerate_cells,
+        "duplicate cell" => report.duplicate_cells_count,
+        "low-incidence vertex" => report.low_incidence_vertices,
+        "unpaired, overused, or misoriented edge" => {
+            report.boundary_edges + report.overused_edges + report.same_direction_edge_pairs
+        }
+        "antipodal edge" => report.antipodal_edges,
+        "disconnected subdivision" => report.connected_components - 1,
+        "bad euler characteristic" => (report.euler_characteristic != 2) as usize,
+        other => panic!("unknown reason {other}"),
+    };
+    assert!(count > 0, "{expected}: {}", report.headline());
+    assert!(!report.is_strictly_valid());
 }
 
 fn diagram_from_effective(
@@ -163,7 +155,7 @@ fn diagram_from_effective(
 #[test]
 fn a_duplicated_cell_is_rejected() {
     let good = crate::compute(&fib_sphere(64)).expect("compute");
-    assert!(verify_sphere_fast(&good).is_ok());
+    assert!(fast::validate_clean(&good).is_some());
     let (vertices, mut cells, mut indices) = effective_arrays(&good);
     let first = cells[0];
     let start = indices.len() as u32;
@@ -194,7 +186,7 @@ fn weld_map_policy_matches_between_fast_gate_and_report() {
     let corrupt =
         SphericalVoronoi::from_raw_parts(generators, vertices, cells, indices, Some(weld_map));
 
-    assert_eq!(verify_sphere_fast(&corrupt), Err("weld map"));
+    assert!(fast::validate_clean(&corrupt).is_none());
     let report = validate_impl(&corrupt);
     assert_eq!(report.welded_twin_cells, 1);
     assert_eq!(report.weld_map_issues, 1);
@@ -486,4 +478,82 @@ fn edge_use_classifier_distinguishes_all_outcomes() {
     assert_eq!(classify_edge_uses(2, false), EdgeUseClass::SameDirection);
     assert_eq!(classify_edge_uses(3, false), EdgeUseClass::Overused);
     assert_eq!(classify_edge_uses(3, true), EdgeUseClass::Overused);
+}
+
+/// The parallel path must report what the full validator would, or decline.
+#[test]
+fn clean_path_agrees_with_the_full_validator() {
+    let mut state = 7u64;
+    let mut below = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    };
+    let mut points = fib_sphere(200);
+    points.push(points[17]);
+    // The second diagram has a vertex at each pole with a hundred corners.
+    let ring = |i: usize| {
+        let a = i as f32 / 100.0 * std::f32::consts::TAU;
+        [a.cos(), a.sin(), 0.0]
+    };
+    let mut ring: Vec<[f32; 3]> = (0..100).map(ring).collect();
+    ring.push(ring[17]);
+    let same = |d: &SphericalVoronoi| {
+        let (clean, full) = (fast::validate_clean(d), validate_impl(d));
+        assert_eq!(clean.is_some(), full.is_strictly_valid(), "{full}");
+        if let Some(clean) = clean {
+            assert_eq!(format!("{clean:?}"), format!("{full:?}"));
+        }
+        full.is_strictly_valid()
+    };
+    let good = [points, ring].map(|points| crate::compute(&points).unwrap());
+    assert!(good.iter().all(same));
+    let mut broken = 0;
+    for case in 0..4_000 {
+        let good = &good[case % 2];
+        let generators: Vec<Vec3> = good
+            .generators()
+            .iter()
+            .map(|p| p.to_array().into())
+            .collect();
+        let mut vertices: Vec<Vec3> = good
+            .vertices()
+            .iter()
+            .map(|p| p.to_array().into())
+            .collect();
+        let mut cells: Vec<_> = (0..good.num_cells())
+            .map(|i| {
+                let len = good.cell(i).len() as u16;
+                crate::diagram::VoronoiCell::new(good.cell_start(i), len)
+            })
+            .collect();
+        let mut indices = good.cell_indices_raw().to_vec();
+        let mut welds = good.weld_map().unwrap().to_vec();
+        for _ in 0..1 + case % 3 {
+            let (i, j) = (below(indices.len()), below(indices.len()));
+            let (c, d) = (below(cells.len()), below(cells.len()));
+            match below(8) {
+                0 => indices[i] = indices[j],
+                1 => indices.swap(i, j),
+                2 => cells[c] = cells[d],
+                3 => {
+                    let start = cells[c].vertex_start();
+                    indices[start..start + cells[c].vertex_count()].reverse();
+                }
+                4 => vertices[below(400) % good.num_vertices()] = vertices[0],
+                5 => vertices.push(Vec3::X),
+                6 => welds[c] = d as u32,
+                _ => {
+                    let len = cells[c].vertex_count() as u16;
+                    cells[c] =
+                        crate::diagram::VoronoiCell::new(cells[c].vertex_start() as u32, len - 1);
+                }
+            }
+        }
+        let diagram =
+            SphericalVoronoi::from_raw_parts(generators, vertices, cells, indices, Some(welds));
+        broken += usize::from(!same(&diagram));
+    }
+    assert!((2_000..4_000).contains(&broken), "{broken}");
 }

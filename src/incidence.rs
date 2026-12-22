@@ -248,3 +248,42 @@ impl Incidence {
         &self.corners[self.first[vertex].load(Relaxed) as usize..end as usize]
     }
 }
+
+/// Union-find that any number of threads may update at once.
+pub(crate) struct SharedSets(Vec<AtomicU32>);
+
+impl SharedSets {
+    pub(crate) fn new(n: usize) -> Self {
+        Self((0..n as u32).into_par_iter().map(AtomicU32::new).collect())
+    }
+
+    fn find(&self, mut x: u32) -> u32 {
+        loop {
+            let parent = self.0[x as usize].load(Relaxed);
+            if parent == x {
+                return x;
+            }
+            // Parents only ever move toward the root, so a lost or repeated
+            // update is harmless.
+            let next = self.0[parent as usize].load(Relaxed);
+            self.0[x as usize].store(next, Relaxed);
+            x = next;
+        }
+    }
+
+    /// Join two sets; false if they were one already.
+    pub(crate) fn union(&self, a: u32, b: u32) -> bool {
+        loop {
+            let (a, b) = (self.find(a), self.find(b));
+            if a == b {
+                return false;
+            }
+            // Roots link to smaller ones, so no cycle can form.
+            let (low, high) = (a.min(b), a.max(b));
+            let root = &self.0[high as usize];
+            if root.compare_exchange(high, low, Relaxed, Relaxed).is_ok() {
+                return true;
+            }
+        }
+    }
+}

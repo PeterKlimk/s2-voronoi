@@ -92,8 +92,8 @@ memory. Raw inputs remain unchecked until entry canonicalization.
   `error.rs` own checked point storage, diagram storage/views, and public errors respectively.
 - `cell_layout.rs` pairs internal cell records with their shared index buffer and owns live-span
   access, including the stale-tail rule used after edges are contracted in place.
-- `cell_mesh.rs` owns explicitly simplified spherical cell meshes and provenance. `adjacency.rs`
-  and `delaunay.rs` derive graph views; `measures.rs` and `spherical_arc.rs` own area, centroid,
+- `cell_mesh.rs` owns explicitly simplified spherical cell meshes and provenance. `incidence.rs`
+  lists the cells at each vertex, from which `adjacency.rs`, `delaunay.rs` and `validation.rs` work; `measures.rs` and `spherical_arc.rs` own area, centroid,
   Lloyd, and owner-conditioned edge geometry.
 - `embedding.rs` owns f64 world-coordinate projection and delegates unit-sphere geometry to the
   common backend. `locate.rs` owns checked point location. `validation.rs` owns strict

@@ -5,9 +5,9 @@
 //! approximate Voronoi fidelity or generic-position heuristics.
 
 mod diagram;
+mod fast;
 
 use crate::SphericalVoronoi;
-use rustc_hash::FxHashSet;
 
 use diagram::validate_impl;
 
@@ -408,7 +408,7 @@ impl DisjointSet {
 /// This intentionally excludes approximate Voronoi-fidelity or generic-position
 /// heuristics.
 pub fn validate(diagram: &SphericalVoronoi) -> ValidationReport {
-    validate_impl(diagram)
+    fast::validate_clean(diagram).unwrap_or_else(|| validate_impl(diagram))
 }
 
 /// Opt-in post-build verification gate (env `VORONOI_MESH_VERIFY=1`).
@@ -431,16 +431,7 @@ pub(crate) fn verify_sphere_if_enabled(
     if !verify_enabled() {
         return Ok(());
     }
-    match verify_sphere_fast(diagram) {
-        Ok(()) => return Ok(()),
-        Err(reason) => {
-            if matches!(std::env::var("VORONOI_MESH_VERIFY_TRACE"), Ok(v) if v == "1") {
-                eprintln!("VORONOI_MESH_VERIFY fast path fell back: {reason}");
-            }
-        }
-    }
-
-    let report = validate_impl(diagram);
+    let report = validate(diagram);
     if report.is_strictly_valid() {
         return Ok(());
     }
@@ -450,13 +441,6 @@ pub(crate) fn verify_sphere_if_enabled(
         "VORONOI_MESH_VERIFY: returned diagram failed strict validation: {}",
         issues.join("; ")
     )))
-}
-
-#[derive(Debug, Clone, Copy)]
-struct EdgeUse {
-    key: u64,
-    forward: bool,
-    cell: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,222 +479,6 @@ fn owner_arc_class(
     neighbor: glam::Vec3,
 ) -> crate::spherical_arc::OwnerArcClass {
     crate::spherical_arc::classify_owner_arc(start, end, owner, neighbor, ANTIPODAL_DOT_EPS)
-}
-
-/// Sort edge-use records by key — in parallel when available. This sort is the
-/// dominant cost of the strict verifiers at scale.
-/// The downstream pairing scan only groups records by key and applies
-/// order-symmetric checks within a group (`len == 2`, opposite `forward`,
-/// commutative DSU union), so an unstable parallel sort is verdict-equivalent
-/// to the sequential one.
-fn sort_edge_uses(edge_uses: &mut [EdgeUse]) {
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::slice::ParallelSliceMut;
-        edge_uses.par_sort_unstable_by_key(|edge| edge.key);
-    }
-    #[cfg(not(feature = "parallel"))]
-    edge_uses.sort_unstable_by_key(|edge| edge.key);
-}
-
-/// Failure taxonomy of the fail-fast sphere validator. The public reporting
-/// validator accumulates counters instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrictValidationIssue {
-    OffSphereVertex,
-    WeldMap,
-    InvalidVertexReference,
-    DuplicateVertexInCell,
-    DegenerateCell,
-    DuplicateCell,
-    LowIncidenceVertex,
-    UnpairedOverusedOrMisorientedEdge,
-    AntipodalEdge,
-    DisconnectedSubdivision,
-    BadEulerCharacteristic,
-}
-
-impl StrictValidationIssue {
-    const fn message(self) -> &'static str {
-        match self {
-            Self::OffSphereVertex => "off-sphere vertex",
-            Self::WeldMap => "weld map",
-            Self::InvalidVertexReference => "invalid vertex reference",
-            Self::DuplicateVertexInCell => "duplicate vertex in cell",
-            Self::DegenerateCell => "degenerate cell",
-            Self::DuplicateCell => "duplicate cell",
-            Self::LowIncidenceVertex => "low-incidence vertex",
-            Self::UnpairedOverusedOrMisorientedEdge => "unpaired, overused, or misoriented edge",
-            Self::AntipodalEdge => "antipodal edge",
-            Self::DisconnectedSubdivision => "disconnected subdivision",
-            Self::BadEulerCharacteristic => "bad euler characteristic",
-        }
-    }
-}
-
-/// Fast success-path verifier for `VORONOI_MESH_VERIFY`.
-///
-/// This checks the same strict sphere contract as [`validate_impl`], but does
-/// not build the detailed diagnostic report. On failure the caller reruns the
-/// full validator to produce the public error message.
-fn verify_sphere_fast(diagram: &SphericalVoronoi) -> Result<(), &'static str> {
-    let num_cells = diagram.num_cells();
-    let num_vertices = diagram.num_vertices();
-
-    if diagram
-        .vertices()
-        .iter()
-        .any(|v| !vertex_is_on_sphere(v.x(), v.y(), v.z()))
-    {
-        return Err(StrictValidationIssue::OffSphereVertex.message());
-    }
-
-    let mut welded_twin_cells = 0usize;
-    let mut is_welded_twin = vec![false; num_cells];
-    for (i, twin_flag) in is_welded_twin.iter_mut().enumerate() {
-        let canonical = diagram.canonical_cell_index(i);
-        if canonical == i {
-            continue;
-        }
-        welded_twin_cells += 1;
-        *twin_flag = true;
-        let canonical_is_canonical =
-            canonical < num_cells && diagram.canonical_cell_index(canonical) == canonical;
-        if !canonical_is_canonical
-            || diagram.cell(i).vertex_indices != diagram.cell(canonical).vertex_indices
-        {
-            return Err(StrictValidationIssue::WeldMap.message());
-        }
-    }
-    let num_faces = num_cells - welded_twin_cells;
-
-    let estimated_directed_edges = diagram.cell_indices_raw().len();
-    let mut unique_cell_signatures: FxHashSet<CellSignature> =
-        FxHashSet::with_capacity_and_hasher(num_faces.max(1), Default::default());
-    let mut vertex_cell_count = vec![0u8; num_vertices];
-    let mut edge_uses = Vec::with_capacity(estimated_directed_edges);
-
-    for cell in diagram.iter_cells() {
-        if is_welded_twin[cell.generator_index] {
-            continue;
-        }
-        let len = cell.len();
-        let mut seen = CellVertexIds::new(len);
-
-        for &vi in cell.vertex_indices {
-            if (vi as usize) >= num_vertices {
-                return Err(StrictValidationIssue::InvalidVertexReference.message());
-            }
-
-            if !seen.insert(vi) {
-                return Err(StrictValidationIssue::DuplicateVertexInCell.message());
-            }
-
-            let count = &mut vertex_cell_count[vi as usize];
-            *count = count.saturating_add(1);
-        }
-
-        let seen_valid = seen.as_slice();
-        if seen_valid.len() < 3 {
-            return Err(StrictValidationIssue::DegenerateCell.message());
-        }
-
-        if let Some(signature) = cell_signature(seen_valid) {
-            if !unique_cell_signatures.insert(signature) {
-                return Err(StrictValidationIssue::DuplicateCell.message());
-            }
-        }
-
-        for edge_idx in 0..len {
-            let a = cell.vertex_indices[edge_idx];
-            let b = cell.vertex_indices[(edge_idx + 1) % len];
-            let (lo, hi, forward) = if a < b { (a, b, true) } else { (b, a, false) };
-            edge_uses.push(EdgeUse {
-                key: edge_key(lo, hi),
-                forward,
-                cell: cell.generator_index as u32,
-            });
-        }
-    }
-
-    let mut used_vertices = 0usize;
-    for &count in &vertex_cell_count {
-        if count > 0 {
-            used_vertices += 1;
-            if count < 3 {
-                return Err(StrictValidationIssue::LowIncidenceVertex.message());
-            }
-        }
-    }
-
-    sort_edge_uses(&mut edge_uses);
-
-    let mut dsu = DisjointSet::new(num_cells);
-    let mut num_edges = 0usize;
-    let mut i = 0usize;
-    while i < edge_uses.len() {
-        num_edges += 1;
-        let first = edge_uses[i];
-        let mut j = i + 1;
-        while j < edge_uses.len() && edge_uses[j].key == first.key {
-            j += 1;
-        }
-
-        let group = &edge_uses[i..j];
-        let opposite_pair = group.len() == 2 && group[0].forward != group[1].forward;
-        if classify_edge_uses(group.len(), opposite_pair) != EdgeUseClass::Paired {
-            return Err(StrictValidationIssue::UnpairedOverusedOrMisorientedEdge.message());
-        }
-        let (a, b) = edge_vertices(first.key);
-        let va = diagram.vertex(a);
-        let vb = diagram.vertex(b);
-        let dot = va.dot(vb);
-        if dot <= -1.0 + ANTIPODAL_DOT_EPS {
-            let owner = diagram.generator(group[0].cell as usize);
-            let neighbor = diagram.generator(group[1].cell as usize);
-            let class = owner_arc_class(
-                glam::Vec3::from_array(va.to_array()),
-                glam::Vec3::from_array(vb.to_array()),
-                glam::Vec3::from_array(owner.to_array()),
-                glam::Vec3::from_array(neighbor.to_array()),
-            );
-            if matches!(
-                class,
-                crate::spherical_arc::OwnerArcClass::ExactPi
-                    | crate::spherical_arc::OwnerArcClass::Invalid
-            ) {
-                return Err(StrictValidationIssue::AntipodalEdge.message());
-            }
-        }
-        if group[0].cell != group[1].cell {
-            dsu.union(group[0].cell as usize, group[1].cell as usize);
-        }
-        i = j;
-    }
-
-    let connected_components = if num_faces == 0 {
-        0
-    } else {
-        let mut roots: FxHashSet<usize> =
-            FxHashSet::with_capacity_and_hasher(num_faces, Default::default());
-        for (cell_idx, &is_twin) in is_welded_twin.iter().enumerate() {
-            if is_twin {
-                continue;
-            }
-            roots.insert(dsu.find(cell_idx));
-        }
-        roots.len()
-    };
-    if connected_components != 1 {
-        return Err(StrictValidationIssue::DisconnectedSubdivision.message());
-    }
-
-    let euler_characteristic = used_vertices as i32 - num_edges as i32 + num_faces as i32;
-    if euler_characteristic != 2 {
-        return Err(StrictValidationIssue::BadEulerCharacteristic.message());
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
